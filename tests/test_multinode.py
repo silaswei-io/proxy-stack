@@ -12,6 +12,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from proxy_stack import render, rules
 from proxy_stack.control import Hub, Server, decode_code, join, origin, request
 from proxy_stack.model import Settings
@@ -106,7 +108,7 @@ class HubTests(unittest.TestCase):
         self.assertNotEqual(alice['proxies'][0]['uuid'], owner['proxies'][0]['uuid'])
         self.assertTrue(all(p['url'].startswith('https://hub.example.com/' + self.store.state()['users']['alice']['token'] + '/rules/') for p in alice['rule-providers'].values()))
         base = self.store.current() / 'sub' / self.store.state()['users']['alice']['token']
-        bootstrap = json.loads((base / 'rules/bootstrap.yaml').read_text())['payload']
+        bootstrap = yaml.safe_load((base / 'rules/bootstrap.yaml').read_text())['payload']
         for entry in ('DOMAIN,hub.example.com', 'DOMAIN,node.example.com', 'IP-CIDR,8.8.8.8/32,no-resolve',
                       'IP-CIDR6,2606:4700:4700::1111/128,no-resolve'):
             self.assertIn(entry, bootstrap)

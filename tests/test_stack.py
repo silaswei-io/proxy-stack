@@ -16,7 +16,7 @@ from unittest.mock import patch
 import yaml
 
 from proxy_stack import render, rules
-from proxy_stack.routes import asset_paths, PUBLIC_PATTERN
+from proxy_stack.routes import RULE_NAMES, asset_paths, PUBLIC_PATTERN
 from proxy_stack.cli import main
 from proxy_stack.cli import serve
 from proxy_stack.model import POLICY, Rule, Settings, groups, parse_entry, username
@@ -426,6 +426,49 @@ class RenderTests(unittest.TestCase):
             self.assertIsNone(public.fullmatch("/" + "a" * 48 + "/" + suffix))
         hashes = {path: hashlib.sha256(text.encode()).hexdigest() for path, text in self.files.items()}
         self.assertEqual(hashes, json.loads((FIXTURES / "render-hashes.json").read_text()))
+
+    def test_rule_providers_use_standard_block_sequence_yaml(self):
+        routing = dict(groups(self.settings, rules.bootstrap()["lists"], [self.settings]))
+        expected_entries = {name: [r.clash() for r in routing[name]] for name in RULE_NAMES if name not in ("direct", "bootstrap")}
+        expected_entries["direct"] = [r.clash() for r in routing["cn"] + routing["direct"]]
+        expected_entries["bootstrap"] = [r.clash() for r in routing["bootstrap"] + routing["inline-private"]]
+        for name in RULE_NAMES:
+            body = self.files[self.base + "rules/" + name + ".yaml"]
+            with self.subTest(provider=name):
+                self.assertFalse(body.lstrip().startswith("{"))
+                self.assertTrue(body.startswith("payload:\n") or body == "payload: []\n")
+                self.assertTrue(body.endswith("\n"))
+                lines = body.splitlines()
+                self.assertEqual(lines[0], "payload:")
+                for line in lines[1:]:
+                    self.assertTrue(line.startswith("  - '") and line.endswith("'"), line)
+                parsed = yaml.safe_load(body)
+                self.assertEqual(parsed, {"payload": expected_entries[name]})
+
+    def test_yaml_payload_quoting_edge_cases_and_empty_list(self):
+        self.assertEqual(render.yaml_payload([]), "payload: []\n")
+        self.assertEqual(yaml.safe_load(render.yaml_payload([])), {"payload": []})
+        tricky = [
+            "DOMAIN-REGEX,^.*\\.goo?le\\.com$",
+            "a'b",
+            "''",
+            'a"b',
+            "foo: bar # baz [1] {a: b}",
+            "yes", "no", "true", "false", "on", "off", "null", "~", "",
+            "123", "0123", "1.0", "2026-01-01",
+            "IP-CIDR6,fc00::/7,no-resolve",
+        ]
+        rendered = render.yaml_payload(tricky)
+        self.assertTrue(rendered.startswith("payload:\n"))
+        self.assertFalse(rendered.lstrip().startswith("{"))
+        for line in rendered.splitlines()[1:]:
+            self.assertTrue(line.startswith("  - '") and line.endswith("'"), line)
+        parsed = yaml.safe_load(rendered)
+        self.assertEqual(parsed, {"payload": tricky})
+        self.assertTrue(all(type(item) is str for item in parsed["payload"]))
+        for invalid in ("a\nb", "a\rb", "a\x00b", "a\tb", 123):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                render.yaml_payload([invalid])
 
 
 if __name__ == "__main__":

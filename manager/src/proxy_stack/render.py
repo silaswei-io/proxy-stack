@@ -27,6 +27,19 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
+def yaml_payload(entries):
+    """Emit standard YAML block-sequence payload for Mihomo rule-providers."""
+    items = list(entries)
+    if not items:
+        return "payload: []\n"
+    lines = ["payload:\n"]
+    for entry in items:
+        if not isinstance(entry, str) or not entry.isprintable():
+            raise ValueError("invalid YAML payload entry")
+        lines.append("  - '" + entry.replace("'", "''") + "'\n")
+    return "".join(lines)
+
+
 def xray(state):
     config = {
         "log": {"loglevel": "warning"},
@@ -249,7 +262,7 @@ def public_files(settings, state, cache):
     # upstream lists are never re-processed per user.
     legacy_shared = dict(shared_map)
     legacy_shared["direct"] = legacy_shared["cn"] + legacy_shared["direct"]
-    shared_providers = {name: encoded({"payload": [r.clash() for r in legacy_shared[name]]})
+    shared_providers = {name: yaml_payload(r.clash() for r in legacy_shared[name])
                         for name in RULE_NAMES if name != "bootstrap"}
     force_proxy_rules = shared_map["force-proxy"]
     inline_private_rules = shared_map["inline-private"]
@@ -289,7 +302,7 @@ def public_files(settings, state, cache):
         files[base + "clash.yaml"] = encoded(clash)
         for name, content in shared_providers.items():
             files[base + "rules/" + name + ".yaml"] = content
-        files[base + "rules/bootstrap.yaml"] = encoded({"payload": [r.clash() for r in user_bootstrap + inline_private_rules]})
+        files[base + "rules/bootstrap.yaml"] = yaml_payload(r.clash() for r in user_bootstrap + inline_private_rules)
         qx_bootstrap = "\n".join(r.qx().replace(", DIRECT", ", direct") for r in user_bootstrap)
         qx_portable_bootstrap = "\n".join(r.qx().rsplit(", ", 1)[0] + (", proxy" if r.policy == POLICY else ", direct")
                                           for r in user_bootstrap)

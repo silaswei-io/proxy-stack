@@ -33,6 +33,11 @@ def subscription(settings=None, endpoints=()):
     return files, json.loads(files[BASE + 'clash.yaml'])
 
 
+def load_payload(text):
+    import yaml
+    return yaml.safe_load(text)['payload']
+
+
 def expand_mihomo(rows, providers):
     """Read actual classical payloads, carrying RULE-SET options into IP rules."""
     expanded = []
@@ -102,7 +107,7 @@ class SeoulParityTests(unittest.TestCase):
 
     def test_all_rule_subscriptions_match_baseline_on_overlaps_and_ip_fallback(self):
         files, config = subscription()
-        payloads = {name: json.loads(files[BASE + 'rules/' + name + '.yaml'])['payload'] for name in RULE_NAMES}
+        payloads = {name: load_payload(files[BASE + 'rules/' + name + '.yaml']) for name in RULE_NAMES}
         oracle = expand_mihomo(FIXTURE['rules'], fixture_payloads())
         mihomo = expand_mihomo(config['rules'], payloads)
         managed = files[BASE + 'qx/rules.list'].splitlines() + ['final, VPS']
@@ -126,7 +131,7 @@ class SeoulParityTests(unittest.TestCase):
 
     def test_mihomo_skips_lan_dns_resolution_but_resolves_cncidr(self):
         files, config = subscription()
-        payloads = {name: json.loads(files[BASE + 'rules/' + name + '.yaml'])['payload'] for name in RULE_NAMES}
+        payloads = {name: load_payload(files[BASE + 'rules/' + name + '.yaml']) for name in RULE_NAMES}
         actual = expand_mihomo(config['rules'], payloads)
         oracle = expand_mihomo(FIXTURE['rules'], fixture_payloads())
         for address, expected in [('10.1.1.1', 'Proxy'), ('fd00::1', 'Proxy'),
@@ -142,14 +147,14 @@ class SeoulParityTests(unittest.TestCase):
         files, config = subscription()
         self.assertEqual(len(files), len(asset_paths(TOKEN)))
         for name in RULE_NAMES:
-            payload = json.loads(files[BASE + 'rules/' + name + '.yaml'])['payload']
+            payload = load_payload(files[BASE + 'rules/' + name + '.yaml'])
             self.assertTrue(payload)
             self.assertTrue(all(row.startswith(('DOMAIN,', 'DOMAIN-SUFFIX,', 'DOMAIN-REGEX,', 'IP-CIDR,', 'IP-CIDR6,')) for row in payload))
-        lan = json.loads(files[BASE + 'rules/lancidr.yaml'])['payload']
+        lan = load_payload(files[BASE + 'rules/lancidr.yaml'])
         self.assertTrue(all(r.endswith(',no-resolve') for r in lan))
-        self.assertIn('DOMAIN-SUFFIX,cn', json.loads(files[BASE + 'rules/direct.yaml'])['payload'])
-        self.assertEqual(len(json.loads(files[BASE + 'rules/force-proxy.yaml'])['payload']), 4)
-        bootstrap = json.loads(files[BASE + 'rules/bootstrap.yaml'])['payload']
+        self.assertIn('DOMAIN-SUFFIX,cn', load_payload(files[BASE + 'rules/direct.yaml']))
+        self.assertEqual(len(load_payload(files[BASE + 'rules/force-proxy.yaml'])), 4)
+        bootstrap = load_payload(files[BASE + 'rules/bootstrap.yaml'])
         self.assertIn('IP-CIDR,10.0.0.0/8,no-resolve', bootstrap)
         self.assertNotIn('bootstrap', config['rule-providers'])
         self.assertNotIn('force-proxy', config['rule-providers'])
