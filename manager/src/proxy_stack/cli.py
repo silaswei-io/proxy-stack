@@ -14,7 +14,7 @@ from . import __version__
 from .model import Settings, default_node_name, username, subscription_endpoint
 from .rules import download
 from .storage import Store
-from .routes import asset_paths, labelled_paths
+from .routes import asset_paths, labelled_paths, universal_path
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -62,9 +62,57 @@ def verify(store, base_url=None):
                         if digest.hexdigest() != expected:
                             raise ValueError("served asset differs from revision")
             checked += 1
+    uni = universal_path(token)
+    clash_expected = manifest["files"]["sub/" + token + "/clash.yaml"]
+    base64_expected = manifest["files"]["sub/" + token + "/base64.txt"]
+    universal_cases = (
+        (uni, "clash-verge/v2.0", "application/yaml", clash_expected, ("GET", "HEAD")),
+        (uni, "mihomo/1.19", "application/yaml", clash_expected, ("GET",)),
+        (uni, "Shadowrocket/2300", "text/plain", base64_expected, ("GET", "HEAD")),
+        (uni, "curl/8.0", "text/plain", base64_expected, ("GET",)),
+        (uni + "?target=clash", "Shadowrocket/2300", "application/yaml", clash_expected, ("GET",)),
+        (uni + "?target=mihomo", "Shadowrocket/2300", "application/yaml", clash_expected, ("GET",)),
+        (uni + "?target=base64", "clash-verge/v2.0", "text/plain", base64_expected, ("GET",)),
+        (uni + "?target=shadowrocket", "mihomo/1.19", "text/plain", base64_expected, ("GET",)),
+        (uni + "?target=v2rayn", "clash-verge/v2.0", "text/plain", base64_expected, ("GET",)),
+    )
+    universal_checked = 0
+    for path, ua, expected_type, expected_digest, methods in universal_cases:
+        for method in methods:
+            request = urllib.request.Request(origin + path, method=method, headers={"User-Agent": ua})
+            with opener.open(request, timeout=20) as response:
+                if (response.status != 200 or response.headers.get("Cache-Control") != "no-store"
+                        or response.headers.get("Referrer-Policy") != "no-referrer"
+                        or response.headers.get("X-Content-Type-Options") != "nosniff"):
+                    raise ValueError("invalid universal subscription response")
+                if response.headers.get_content_type() != expected_type:
+                    raise ValueError("unexpected universal subscription MIME type")
+                interval = response.headers.get("profile-update-interval")
+                disposition = response.headers.get("Content-Disposition") or ""
+                vary_values = response.headers.get_all("Vary") if hasattr(response.headers, "get_all") else None
+                vary = ", ".join(vary_values) if vary_values else (response.headers.get("Vary") or "")
+                if not (interval and interval.isdigit()) or "attachment" not in disposition.lower() or "user-agent" not in vary.lower():
+                    raise ValueError("missing universal subscription client headers")
+                if method == "GET":
+                    digest = hashlib.sha256()
+                    total = 0
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > 128 * 1024 * 1024:
+                            raise ValueError("published asset too large")
+                        digest.update(chunk)
+                    if digest.hexdigest() != expected_digest:
+                        raise ValueError("served universal subscription differs from revision")
+            universal_checked += 1
     for path in ("/", "/manifest.json", "/current/", "/sub/" + token + "/", "/sub/" + "0" * 48 + "/clash.yaml",
                  "/" + token + "/", "/" + token + "/rules/unknown", "/" + "0" * 48 + "/clash",
-                 "/" + token + "/quantumult-x/../clash", "/" + token + "/clash?extra=1"):
+                 "/" + token + "/quantumult-x/../clash", "/" + token + "/clash?extra=1",
+                 "/" + "0" * 48 + "/sub", "/" + token + "/sub/", "/" + token + "/sub?extra=1",
+                 "/" + token + "/sub?target=unknown", "/" + token + "/sub?target=clash&extra=1",
+                 "/" + token + "/sub/../clash", "/" + token + "/base64?extra=1"):
         try:
             opener.open(origin + path, timeout=20).close()
         except urllib.error.HTTPError as error:
@@ -75,7 +123,8 @@ def verify(store, base_url=None):
     with store.locked(updater=True):
         if store.current().name != manifest["revision"]:
             raise ValueError("publication changed during verification")
-    return {"http_verified": checked, "tls_chain_verified": origin.startswith("https://"),
+    return {"http_verified": checked, "universal_verified": universal_checked,
+            "tls_chain_verified": origin.startswith("https://"),
             "native_qx": "UNVERIFIED on iOS", "external_client_reachability": "not tested", "vless_egress": "not tested by verify"}
 
 
@@ -212,7 +261,9 @@ def main(argv=None):
                     none_access=getattr(args, "none", False),
                 )
                 if args.action == "add" and not args.all and not args.node and not args.chain:
-                    print("User added with empty restricted scope (grant access with 'user grant' or 'user set'); configuration published. Check node list for pending/synced/offline.")
+                    print("User added with empty restricted scope (grant access with 'user grant' or 'user set'; view universal/legacy subscription URLs with 'links --user " + args.name + " --labelled'); configuration published. Check node list for pending/synced/offline.")
+                elif args.action == "add":
+                    print("User added and configuration published (view universal/legacy subscription URLs with 'links --user " + args.name + " --labelled'); runtimes will apply and acknowledge. Check node list for pending/synced/offline.")
                 else:
                     print("User configuration published; runtimes will apply and acknowledge. Check node list for pending/synced/offline.")
         elif args.command == "update-rules":

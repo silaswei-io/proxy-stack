@@ -411,25 +411,50 @@ class AccessControlTests(unittest.TestCase):
             aliases["/" + legacy] = (directory / legacy, mime)
 
         class FakeResponse(io.BytesIO):
-            def __init__(self, body, mime):
+            def __init__(self, body, mime, extra_headers=None):
                 super().__init__(body)
                 self.status = 200
                 self._mime = mime
+                self._headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                                 "X-Content-Type-Options": "nosniff"}
+                if extra_headers:
+                    self._headers.update(extra_headers)
                 self.headers = self
 
             def get(self, key, default=None):
-                return {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-                        "X-Content-Type-Options": "nosniff"}.get(key, default)
+                return self._headers.get(key, default)
 
             def get_content_type(self):
                 return self._mime
 
+        import re as _re
+        from proxy_stack.routes import UNIVERSAL_QUERY_ALLOWED, UNIVERSAL_QUERY_CLASH, UNIVERSAL_UA_CLASH, universal_path
+        owner_uni = universal_path(owner_token)
+
         def fake_open(req, timeout=20):
             url = req if isinstance(req, str) else req.full_url
             path = url.removeprefix("https://hub.example.com")
+            method = "GET" if isinstance(req, str) else getattr(req, "method", "GET")
+            if path == owner_uni or path.startswith(owner_uni + "?"):
+                query = path.split("?", 1)[1] if "?" in path else ""
+                if "?" in path and not _re.fullmatch(UNIVERSAL_QUERY_ALLOWED, query):
+                    import urllib.error
+                    raise urllib.error.HTTPError(url, 404, "not found", None, None)
+                ua = "" if isinstance(req, str) else (req.get_header("User-agent") or "")
+                is_clash = bool(_re.fullmatch(UNIVERSAL_QUERY_CLASH, query)) or (
+                    "?" not in path and bool(_re.search(UNIVERSAL_UA_CLASH, ua))
+                )
+                rel = "sub/" + owner_token + ("/clash.yaml" if is_clash else "/base64.txt")
+                mime = "application/yaml" if is_clash else "text/plain"
+                fname = "proxy-stack.yaml" if is_clash else "proxy-stack"
+                body = b"" if method == "HEAD" else (directory / rel).read_bytes()
+                return FakeResponse(body, mime, {
+                    "Vary": "User-Agent", "profile-update-interval": "24",
+                    "Content-Disposition": f'attachment; filename="{fname}"',
+                })
             if path in aliases:
                 file_path, mime = aliases[path]
-                body = b"" if getattr(req, "method", "GET") == "HEAD" else file_path.read_bytes()
+                body = b"" if method == "HEAD" else file_path.read_bytes()
                 return FakeResponse(body, mime)
             import urllib.error
             raise urllib.error.HTTPError(url, 404, "not found", None, None)
@@ -438,6 +463,7 @@ class AccessControlTests(unittest.TestCase):
             build.return_value.open.side_effect = fake_open
             result = verify(self.store)
         self.assertEqual(result["http_verified"], 2 * len(asset_paths(owner_token)))
+        self.assertGreaterEqual(result["universal_verified"], 11)
 
     def test_proxyctl_wrapper_matches_packaged_template(self):
         from importlib.resources import files

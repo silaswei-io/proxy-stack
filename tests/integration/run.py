@@ -379,35 +379,50 @@ def main():
 
             manager("verify", "--base-url", "http://caddy:8080")
             token = state["users"]["owner"]["token"]
-            def request(path, method="GET", tls=False):
+            def request(path, method="GET", tls=False, headers=None):
                 context = ssl.create_default_context(cafile=str(ca))
                 connection = (http.client.HTTPSConnection("localhost", tls_port, context=context, timeout=10)
                               if tls else http.client.HTTPConnection("127.0.0.1", http_port, timeout=10))
                 try:
-                    connection.request(method, path)
+                    connection.request(method, path, headers=headers or {})
                     response = connection.getresponse()
-                    return response.status, dict(response.getheaders()), response.read()
+                    merged = {}
+                    for key, value in response.getheaders():
+                        lower = key.lower()
+                        merged[lower] = (merged[lower] + ", " + value) if lower in merged else value
+                    return response.status, merged, response.read()
                 finally:
                     connection.close()
 
             asset = "/sub/" + token + "/clash.yaml"
-            from proxy_stack.routes import asset_paths
+            from proxy_stack.routes import asset_paths, universal_path
+            clash_expected = (data / "public/current/sub" / token / "clash.yaml").read_bytes()
+            base64_expected = (data / "public/current/sub" / token / "base64.txt").read_bytes()
+            uni = universal_path(token)
             for tls in (False, True):
                 for clean, legacy, mime in asset_paths(token):
                     status, headers, body = request(clean, tls=tls)
-                    assert status == 200 and headers["Content-Type"].split(';')[0] == mime
-                    assert headers["Cache-Control"] == "no-store"
-                    assert headers["Referrer-Policy"] == "no-referrer" and headers["X-Content-Type-Options"] == "nosniff"
+                    assert status == 200 and headers["content-type"].split(';')[0] == mime
+                    assert headers["cache-control"] == "no-store"
+                    assert headers["referrer-policy"] == "no-referrer" and headers["x-content-type-options"] == "nosniff"
                     assert request('/' + legacy, tls=tls)[2] == body
                     for alias in (clean, '/' + legacy):
                         status, head, empty = request(alias, method="HEAD", tls=tls)
-                        assert status == 200 and not empty and head['Content-Type'].split(';')[0] == mime
+                        assert status == 200 and not empty and head['content-type'].split(';')[0] == mime
                         for method in ('POST', 'PUT', 'DELETE', 'OPTIONS'):
                             assert request(alias, method=method, tls=tls)[0] == 404
                     if clean.endswith('/clash'):
+                        assert headers["profile-update-interval"] == "24"
+                        assert "proxy-stack.yaml" in headers["content-disposition"]
                         config = json.loads(body)
                         assert config["proxies"][0]["uuid"] == state["users"]["owner"]["uuid"]
                         urls = [provider['url'] for provider in config['rule-providers'].values()]
+                    elif clean.endswith('/base64'):
+                        assert headers["profile-update-interval"] == "24"
+                        assert "attachment" in headers["content-disposition"]
+                        decoded_lines = base64.b64decode(body).decode("utf-8").splitlines()
+                        assert len(decoded_lines) == 1 and decoded_lines[0].startswith("vless://" + state["users"]["owner"]["uuid"] + "@")
+                        urls = []
                     elif clean.endswith('/quantumult-x'):
                         urls = re.findall(r'https://[^,\s]+', body.decode())
                         assert any(url.endswith('/quantumult-x/rules') for url in urls)
@@ -425,20 +440,60 @@ def main():
                         path = urlsplit(url).path
                         assert path.startswith('/' + token + '/') and not path.endswith(('.yaml', '.txt', '.list', '.conf'))
                         assert request(path, tls=tls)[0] == 200
+                # Universal subscription endpoint: UA auto-detection and ?target= override precedence.
+                for query, ua, want_clash in (
+                    ("", "clash-verge/v2.0", True),
+                    ("", "mihomo/1.19", True),
+                    ("", "FlClash/v0.8.7", True),
+                    ("", "Stash/2.6.0", True),
+                    ("", "Shadowrocket/2300", False),
+                    ("", "v2rayN/7.0", False),
+                    ("", "curl/8.7.1", False),
+                    ("", "", False),
+                    ("?target=clash", "Shadowrocket/2300", True),
+                    ("?target=MIHOMO", "Shadowrocket/2300", True),
+                    ("?target=base64", "clash-verge/v2.0", False),
+                    ("?target=Shadowrocket", "mihomo/1.19", False),
+                    ("?target=v2ray", "clash-verge/v2.0", False),
+                    ("?target=v2rayN", "mihomo/1.19", False),
+                    ("?target=uri", "Stash/2.6.0", False),
+                ):
+                    hdrs = {"User-Agent": ua} if ua else {}
+                    status, rheaders, body = request(uni + query, tls=tls, headers=hdrs)
+                    assert status == 200, (tls, query, ua, status)
+                    assert rheaders["cache-control"] == "no-store"
+                    assert rheaders["referrer-policy"] == "no-referrer" and rheaders["x-content-type-options"] == "nosniff"
+                    assert "user-agent" in rheaders.get("vary", "").lower()
+                    assert rheaders["profile-update-interval"] == "24"
+                    assert "attachment" in rheaders.get("content-disposition", "").lower()
+                    if want_clash:
+                        assert rheaders["content-type"].startswith("application/yaml")
+                        assert body == clash_expected
+                    else:
+                        assert rheaders["content-type"].startswith("text/plain")
+                        assert body == base64_expected
+                for ua, want_mime in (("clash-verge/v2.0", "application/yaml"), ("Shadowrocket/2300", "text/plain")):
+                    status, head, empty = request(uni, method="HEAD", tls=tls, headers={"User-Agent": ua})
+                    assert status == 200 and not empty and head["content-type"].startswith(want_mime)
+                for method in ("POST", "PUT", "DELETE", "OPTIONS"):
+                    assert request(uni, method=method, tls=tls)[0] == 404
                 for path in ("/", "/manifest.json", "/releases/", "/sub/" + token + "/", "/sub/" + token + "/qx/../clash.yaml",
                              "/sub/" + token + "/%2e%2e/%2e%2e/model/state.json", "/sub/" + "0" * 48 + "/clash.yaml",
                              asset + "?extra=1", asset.replace("/clash.yaml", "/./clash.yaml"), asset.replace("/clash.yaml", "//clash.yaml"),
                              '/' + token + '/', '/' + token + '/rules/unknown', '/' + token + '/quantumult-x/../clash',
                              '/' + token + '/rules/%2e%2e/clash', '/' + token + '/clash?extra=1',
                              '/' + token + '//clash', '/' + token + '/./clash', '/' + token + '/clash/',
-                             '/' + '0' * 48 + '/clash', '/' + token + '/clash.yaml'):
+                             '/' + '0' * 48 + '/clash', '/' + token + '/clash.yaml',
+                             '/' + '0' * 48 + '/sub', uni + '/', uni + '?', uni + '?extra=1',
+                             uni + '?target=unknown', uni + '?target=clash&extra=1',
+                             uni + '/../clash', '/' + token + '/base64?extra=1'):
                     assert request(path, tls=tls)[0] == 404, path
                 for control_path in ('poll','ack','detach'):
                     # Empty POST bodies are rejected by the actual internal API,
                     # proving Caddy forwards exact routes in HTTP and TLS modes.
                     assert request('/control/v1/'+control_path,method='POST',tls=tls)[0] == 413
                 assert request('/control/v1/enroll',method='POST',tls=tls)[0] == 413
-            print("PASS: exact GET/HEAD routes; denied unknown paths, traversal and directory listing; real TLS chain verified")
+            print("PASS: exact GET/HEAD routes, universal UA/query routing & headers; denied unknown paths, traversal and directory listing; real TLS chain verified")
 
             context = ssl.create_default_context(cafile=str(ca))
             tunnel(tls_port, context, state, state["users"]["owner"], origin_ip)
@@ -452,6 +507,9 @@ def main():
                     for method in ('GET', 'HEAD'):
                         assert request(alias, method=method)[0] == 404
                         assert request(alias, method=method, tls=True)[0] == 404
+            for method in ('GET', 'HEAD'):
+                assert request(universal_path(old['token']), method=method)[0] == 404
+                assert request(universal_path(old['token']), method=method, tls=True)[0] == 404
             wait_xray()
             tunnel(tls_port, context, state, state["users"]["owner"], origin_ip)
             tunnel(tls_port, context, state, state["users"]["bob"], origin_ip)

@@ -3,6 +3,7 @@ import io
 import fcntl
 import json
 import os
+import re
 import tempfile
 import unittest
 import urllib.error
@@ -13,7 +14,14 @@ from unittest.mock import patch
 
 from proxy_stack.cli import main, verify
 from proxy_stack.model import Settings
-from proxy_stack.routes import asset_paths, labelled_paths
+from proxy_stack.routes import (
+    UNIVERSAL_QUERY_ALLOWED,
+    UNIVERSAL_QUERY_CLASH,
+    UNIVERSAL_UA_CLASH,
+    asset_paths,
+    labelled_paths,
+    universal_path,
+)
 from proxy_stack.storage import Store
 
 
@@ -29,11 +37,34 @@ class VerifyRoutesTests(unittest.TestCase):
 
     def open(self, request, timeout):
         url = request if isinstance(request, str) else request.full_url
-        path = url.removeprefix('https://proxy.example.com')
-        self.calls.append((path, 'GET' if isinstance(request, str) else request.get_method()))
+        raw = url.removeprefix('https://proxy.example.com')
+        method = 'GET' if isinstance(request, str) else request.get_method()
+        ua = '' if isinstance(request, str) else (request.get_header('User-agent') or '')
+        self.calls.append((raw, method))
+        uni = universal_path(self.token)
+        if raw == uni or raw.startswith(uni + '?'):
+            query = raw.split('?', 1)[1] if '?' in raw else ''
+            if '?' in raw and not re.fullmatch(UNIVERSAL_QUERY_ALLOWED, query):
+                raise urllib.error.HTTPError(url, 404, 'not found', None, None)
+            is_clash = bool(re.fullmatch(UNIVERSAL_QUERY_CLASH, query)) or (
+                '?' not in raw and bool(re.search(UNIVERSAL_UA_CLASH, ua))
+            )
+            name = 'sub/' + self.token + ('/clash.yaml' if is_clash else '/base64.txt')
+            mime = 'application/yaml' if is_clash else 'text/plain'
+            filename = 'proxy-stack.yaml' if is_clash else 'proxy-stack'
+            body = b'' if method == 'HEAD' else (self.store.current() / name).read_bytes()
+            result = io.BytesIO(body)
+            result.status = 200
+            result.headers = Message()
+            for key, value in (('Content-Type', mime + '; charset=utf-8'), ('Cache-Control', 'no-store'),
+                               ('Referrer-Policy', 'no-referrer'), ('X-Content-Type-Options', 'nosniff'),
+                               ('Vary', 'User-Agent'), ('profile-update-interval', '24'),
+                               ('Content-Disposition', f'attachment; filename="{filename}"')):
+                result.headers[key] = value
+            return result
         for clean, name, mime in self.paths:
-            if path in (clean, '/' + name):
-                body = (self.store.current() / name).read_bytes()
+            if raw in (clean, '/' + name):
+                body = b'' if method == 'HEAD' else (self.store.current() / name).read_bytes()
                 result = io.BytesIO(body)
                 result.status = 200
                 result.headers = Message()
@@ -48,13 +79,20 @@ class VerifyRoutesTests(unittest.TestCase):
             build.return_value.open.side_effect = self.open
             result = verify(self.store)
         self.assertEqual(result['http_verified'], len(self.paths) * 2)
+        self.assertGreaterEqual(result['universal_verified'], 11)
         for clean, name, _ in self.paths:
             for alias in (clean, '/' + name):
                 for method in ('GET', 'HEAD'):
                     self.assertIn((alias, method), self.calls)
+        uni = universal_path(self.token)
+        for suffix in ('', '?target=clash', '?target=mihomo', '?target=base64', '?target=shadowrocket', '?target=v2rayn'):
+            self.assertIn((uni + suffix, 'GET'), self.calls)
+        self.assertIn((uni, 'HEAD'), self.calls)
         portable = ('/' + self.token + '/quantumult-x/rules-portable',
                     'sub/' + self.token + '/qx/rules-portable.list', 'text/plain')
         self.assertIn(portable, self.paths)
+        b64 = ('/' + self.token + '/base64', 'sub/' + self.token + '/base64.txt', 'text/plain')
+        self.assertIn(b64, self.paths)
         config = json.loads((self.store.current() / self.paths[0][1]).read_text())
         for resource in config['rule-providers'].values():
             self.assertIn((resource['url'].removeprefix('https://proxy.example.com'), 'GET'), self.calls)
@@ -108,5 +146,8 @@ class VerifyRoutesTests(unittest.TestCase):
         for label, clean in labelled_paths(self.token):
             self.assertIn('https://proxy.example.com' + clean, text)
             self.assertIn(label + ': ', text)
-        self.assertEqual(len(labelled_paths(self.token)), 5)
+        self.assertEqual(len(labelled_paths(self.token)), 7)
+        self.assertEqual(labelled_paths(self.token)[0][1], '/' + self.token + '/sub')
+        self.assertIn('?target=clash|base64', text)
+        self.assertIn('https://proxy.example.com/' + self.token + '/base64', text)
         self.assertEqual(self.store.state()['users'], before)

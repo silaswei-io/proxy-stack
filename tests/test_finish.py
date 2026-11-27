@@ -69,7 +69,7 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn('订阅就绪：HTTPS 内容已校验；已确认节点 1', output)
         self.assertIn(self.store.state()['users']['owner']['token'], output)
-        self.assertEqual(output.count('https://'), 5)
+        self.assertEqual(output.count('https://'), 7)
         token = self.store.state()['users']['owner']['token']
         menu = io.StringIO()
         with patch.dict(os.environ, PROXY_STACK_DATA=str(self.store.root)), contextlib.redirect_stdout(menu):
@@ -82,7 +82,7 @@ class FinishTests(unittest.TestCase):
         self.assertIn('filter_remote；需完整配置的 VPS 策略', output)
         self.assertIn('filter_remote；内置 proxy/direct', output)
         self.assertIn(f'https://proxy.example.com:34567/{token}/quantumult-x/rules-portable', output)
-        self.assertLessEqual(len(output.splitlines()), 10)
+        self.assertLessEqual(len(output.splitlines()), 12)
         silent = io.StringIO()
         with contextlib.redirect_stdout(silent):
             self.assertEqual(finish.finish(self.store, silent=True), 0)

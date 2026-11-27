@@ -429,7 +429,9 @@ class InstallerTests(unittest.TestCase):
         self.assert_ok(result)
         self.assertIn('订阅就绪', result.stdout)
         expected_links = [label + '（私密）：' + origin + '/' + token + '/' + suffix for label, suffix in (
-            ('Mihomo / Clash Meta', 'clash'),
+            ('通用订阅（Clash / Mihomo / Shadowrocket / v2rayN；支持 ?target=clash|base64）', 'sub'),
+            ('Mihomo / Clash Meta（兼容固定链接）', 'clash'),
+            ('Shadowrocket / v2rayN Base64（固定链接）', 'base64'),
             ('Quantumult X 完整配置（配置文件导入）', 'quantumult-x'),
             ('Quantumult X 节点（server_remote）', 'quantumult-x/nodes'),
             ('Quantumult X 受管规则（filter_remote；需完整配置的 VPS 策略）', 'quantumult-x/rules'),

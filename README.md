@@ -1,6 +1,6 @@
 # proxy-stack v1.0.0
 
-一个订阅中心管理多台机器。每位朋友各有稳定订阅 URL 和独立 UUID；同一个 Mihomo/Clash Meta 或 Quantumult X 订阅包含发布的就绪节点与服务端两跳线路。国内、局域网、Apple/iCloud 直连，其余走 `VPS` 节点组。没有就绪节点时，默认代理流量被拒绝，避免意外直连。
+一个订阅中心管理多台机器。每位朋友各有稳定订阅 URL 和独立 UUID；同一个通用订阅地址 `/<token>/sub` 按客户端 `User-Agent` 或 `?target=clash|base64` 自动返回 Mihomo/Clash Meta YAML 或标准 Base64 节点列表（兼容 Shadowrocket / v2rayN / v2rayNG / Karing），同时完整保留原有固定 Clash 与 Quantumult X 订阅链接。国内、局域网、Apple/iCloud 直连，其余走 `VPS` 节点组。没有就绪节点时，默认代理流量被拒绝，避免意外直连。
 
 已安装且登记了节点的中心，可以另外添加独立订阅别名：`./proxyctl domain add sub.example.com`。它保留原控制/节点地址和所有身份，单独管理别名 HTTPS；菜单 16–19 可查看、添加、移除和恢复。使用方式、DNS/端口要求、已有手工别名迁移及事务回滚见 [订阅域名管理](docs/SUBSCRIPTION_DOMAINS.md)。原安装器的域名/HTTPS 安装功能继续按下面流程使用。
 
@@ -69,7 +69,7 @@ docker run --rm ghcr.io/silaswei-io/proxy-stack:v1.0.0 installer | bash -s -- \
 /opt/proxy-stack/proxyctl menu         # 重试完成检查；我的订阅查看 Quantumult X 等链接
 ```
 
-`finish` 仅在公共 HTTPS 返回本中心当前订阅、且该订阅至少有一条已发布的就绪可选线路时，显示 Mihomo 和 Quantumult X 的五个实际私密 URL（与菜单「我的订阅」一致）。直连线路需要对应节点已确认当前配置且租约有效，两跳线路需要入口和出口同时满足；隐藏的直连不计数。检查始终验证 TLS，不跟随重定向、不使用环境代理，网络等待不持有状态锁。节点检查自身 HTTPS/WSS 和运行/同步，不检查订阅。它不代表真实客户端导入或代理出站验收，也不能保证云防火墙、NAT、公共 ACME 签发和持续续期。
+`finish` 仅在公共 HTTPS 返回本中心当前订阅、且该订阅至少有一条已发布的就绪可选线路时，显示通用订阅、Mihomo、Base64 和 Quantumult X 的实际私密 URL（与菜单「我的订阅」一致）。直连线路需要对应节点已确认当前配置且租约有效，两跳线路需要入口和出口同时满足；隐藏的直连不计数。检查始终验证 TLS，不跟随重定向、不使用环境代理，网络等待不持有状态锁。节点检查自身 HTTPS/WSS 和运行/同步，不检查订阅。它不代表真实客户端导入或代理出站验收，也不能保证云防火墙、NAT、公共 ACME 签发和持续续期。
 
 ## 服务端两跳线路
 
@@ -98,8 +98,8 @@ docker run --rm ghcr.io/silaswei-io/proxy-stack:v1.0.0 installer | bash -s -- \
 
 ```sh
 ./proxyctl menu                     # 中文菜单；终端中无参数也可打开
-./proxyctl finish                   # 检查完成条件；成功才显示 Mihomo / Quantumult X 链接
-./proxyctl links --labelled         # 显式披露 owner 五个私密 URL，不检查就绪
+./proxyctl finish                   # 检查完成条件；成功才显示通用 / Mihomo / Base64 / Quantumult X 链接
+./proxyctl links --labelled         # 显式披露 owner 全部私密 URL（含通用订阅与兼容链接），不检查就绪
 ./proxyctl user list                              # 查看所有用户与权限范围（all 或指定节点/线路）
 ./proxyctl user add alice                         # 默认最小权限（无节点/无线路），后续可按需授权
 ./proxyctl user add bob --chain usa --node local  # 创建时直接授予指定节点/两跳线路
@@ -116,14 +116,16 @@ docker run --rm ghcr.io/silaswei-io/proxy-stack:v1.0.0 installer | bash -s -- \
 ./proxyctl node join                # 节点读入加入码；隐藏终端输入，也接受 stdin
 ./proxyctl detach                   # 节点停止参与中心；中心不可达时本地仍会解除
 ./proxyctl status
-./proxyctl verify                   # 中心真实 HTTPS 资源哈希、MIME、GET/HEAD 检查
+./proxyctl verify                   # 中心真实 HTTPS 资源哈希、MIME、GET/HEAD 及通用订阅 UA/target 检查
 ./proxyctl update-rules
 ./proxyctl upgrade                  # 拉取 v1.0.0，重建原本运行的服务；保留身份与模板，迁移旧官方镜像默认
 ./proxyctl up
 ./proxyctl down                     # 保留数据与证书，不接受删除参数
 ```
 
-订阅使用不带扩展名的私密地址：`https://host/<48hex-token>/clash`、`/<48hex-token>/quantumult-x`（完整配置）、`/<48hex-token>/quantumult-x/nodes`、`/<48hex-token>/quantumult-x/rules`（受管规则）、`/<48hex-token>/quantumult-x/rules-portable`（独立规则）。Mihomo 规则资源为 `/<48hex-token>/rules/<name>`。token 保持原有 48 位十六进制熵；旧 `/sub/<token>/clash.yaml`、`/sub/<token>/qx/...` 和规则地址继续可用。Caddy 仅对精确 GET/HEAD 做内部映射，不跳转、不接受查询参数；底层文件和 manifest 路径保持兼容。
+订阅使用不带扩展名的私密地址：
+- **通用订阅**：`https://host/<48hex-token>/sub`（推荐）——同一地址同时适配 Clash/Mihomo（Clash Verge、Clash Meta、FlClash、Mihomo、Stash）与 Shadowrocket / v2rayN / v2rayNG / Karing。Caddy 按优先级路由：先识别显式查询参数 `?target=clash|mihomo`（返回 Clash YAML）或 `?target=base64|shadowrocket|v2ray|v2rayn|uri`（返回标准 Base64 `vless://` 节点列表，不区分大小写），未传参数时按 `User-Agent` 自动识别（Clash/Mihomo/Stash 系列返回 Clash YAML，其余客户端与默认回退返回 Base64），并附带 `profile-update-interval`、`Content-Disposition` 和 `Vary: User-Agent` 响应头。
+- **固定兼容地址**：`/<48hex-token>/clash`、`/<48hex-token>/base64`、`/<48hex-token>/quantumult-x`（完整配置）、`/<48hex-token>/quantumult-x/nodes`、`/<48hex-token>/quantumult-x/rules`（受管规则）、`/<48hex-token>/quantumult-x/rules-portable`（独立规则）。Mihomo 规则资源为 `/<48hex-token>/rules/<name>`。token 保持原有 48 位十六进制熵；旧 `/sub/<token>/clash.yaml`、`/sub/<token>/base64.txt`、`/sub/<token>/qx/...` 和规则地址继续可用。Caddy 仅对精确 GET/HEAD 做内部映射，不跳转；非通用地址拒绝查询参数，通用地址仅接受上述合法 `target` 参数，其余一律返回 404。底层文件和 manifest 路径保持兼容，且 Base64 与 Clash 严格复用同一套用户 ACL 与直连隐藏规则。
 
 Quantumult X 的 `quantumult-x` 链接应按**完整配置文件**导入，其中已配置 `VPS` 策略组、节点和规则资源。保留自己的配置时，将 `quantumult-x/nodes` 放入 `[server_remote]`，将 `quantumult-x/rules-portable` 放入 `[filter_remote]`；独立规则仅使用内置 `proxy/direct`，无需自建 `VPS` 组，代理节点由客户端选择。原 `quantumult-x/rules` 及旧 `qx/rules.list` 保留 `direct/VPS`，仍供完整配置的自定义 `VPS` 组使用。两个版本的规则顺序和匹配条件相同；不要设置统一的 `force-policy`，以免覆盖直连分流。`rules/<name>` 是 Mihomo 的 YAML `payload`，不能作为 QX 的 `filter_remote`；完整配置也不能当节点或规则资源导入，否则会产生格式错误。QX 原生 iOS 导入仍待实机验证。
 

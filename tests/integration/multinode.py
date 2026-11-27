@@ -437,7 +437,27 @@ os.execv('/usr/local/bin/xray',['xray']+args)
     scoped_clash = json.loads(https(0, '/' + scoped['token'] + '/clash')[1])
     assert [p['name'] for p in scoped_clash['proxies']] == ['Exit2 via Entry']
     assert scoped_clash['proxy-groups'][0]['proxies'] == ['Exit2 via Entry']
-    for asset_suffix in ('clash', 'quantumult-x', 'quantumult-x/nodes', 'quantumult-x/rules',
+    # Verify universal subscription endpoint for restricted user under Clash UA, Shadowrocket UA, and ?target= overrides.
+    import base64 as _b64
+    from urllib.parse import parse_qs as _pqs, unquote as _unquote, urlsplit as _urlsplit
+    scoped_uni = '/' + scoped['token'] + '/sub'
+    assert json.loads(https(0, scoped_uni, headers={'User-Agent': 'clash-verge/v2.0'})[1]) == scoped_clash
+    assert json.loads(https(0, scoped_uni + '?target=clash', headers={'User-Agent': 'Shadowrocket/2300'})[1]) == scoped_clash
+    sr_body = https(0, scoped_uni, headers={'User-Agent': 'Shadowrocket/2300'})[1]
+    assert https(0, scoped_uni + '?target=base64', headers={'User-Agent': 'mihomo/1.19'})[1] == sr_body
+    sr_lines = _b64.b64decode(sr_body).decode('utf-8').splitlines()
+    assert len(sr_lines) == 1
+    sr_parts = _urlsplit(sr_lines[0])
+    sr_params = {k: v[0] for k, v in _pqs(sr_parts.query).items()}
+    assert sr_parts.scheme == 'vless'
+    assert sr_parts.username == credential(scoped['uuid'], usa2_id)
+    assert sr_parts.hostname == domains[1] and sr_parts.port == 8443
+    assert sr_params['encryption'] == 'none' and sr_params['security'] == 'tls' and sr_params['type'] == 'ws'
+    assert sr_params['sni'] == domains[1] and sr_params['host'] == domains[1]
+    assert sr_params['path'] == json.loads((data[1] / 'model/state.json').read_text())['ws_path']
+    assert _unquote(sr_parts.fragment) == 'Exit2 via Entry'
+    assert 'node2.example.com' not in sr_lines[0] and 'node3.example.com' not in sr_lines[0] and scoped['uuid'] not in sr_lines[0]
+    for asset_suffix in ('clash', 'base64', 'quantumult-x', 'quantumult-x/nodes', 'quantumult-x/rules',
                          'quantumult-x/rules-portable', 'rules/bootstrap'):
         body = https(0, '/' + scoped['token'] + '/' + asset_suffix)[1].decode()
         assert 'node2.example.com' not in body, asset_suffix
@@ -480,6 +500,8 @@ os.execv('/usr/local/bin/xray',['xray']+args)
     nobody_clash = json.loads(https(0, '/' + nobody['token'] + '/clash')[1])
     assert nobody_clash['proxies'] == []
     assert nobody_clash['proxy-groups'][0]['proxies'] == ['REJECT']
+    assert https(0, '/' + nobody['token'] + '/sub', headers={'User-Agent': 'Shadowrocket/2300'})[1] == b''
+    assert https(0, '/' + nobody['token'] + '/base64')[1] == b''
     assert b'static = VPS, reject' in https(0, '/' + nobody['token'] + '/quantumult-x')[1]
     nobody_dir = directory / 'mihomo-nobody'
     nobody_dir.mkdir()

@@ -1,8 +1,16 @@
 # 客户端导入与待完成验收
 
+## 通用订阅（推荐：Clash / Mihomo / Shadowrocket / v2rayN / v2rayNG / Karing）
+
+`./proxyctl links [--user alice] --labelled` 第一条输出通用订阅地址：`https://<host>/<token>/sub`。
+
+- **自动识别**：Clash Verge、Clash Meta、Mihomo、FlClash、Stash 等客户端直接导入即可获取完整 Mihomo/Clash YAML；Shadowrocket、v2rayN、v2rayNG、Karing 等客户端直接导入即可获取标准 Base64 编码的 `vless://` 节点列表。
+- **手动覆盖格式**：可在通用订阅地址后附加 `?target=clash`（或 `mihomo`）强制返回 Clash YAML，或附加 `?target=base64`（或 `shadowrocket`、`v2ray`、`v2rayn`、`uri`）强制返回 Base64 节点列表；也可直接使用固定链接 `/<token>/clash` 或 `/<token>/base64`。
+- **Shadowrocket 导入要点**：在 Shadowrocket 中选择「添加订阅」，粘贴 `/<token>/sub` 即可，响应头会自动提供订阅名称与 24 小时更新周期。节点列表仅包含该用户已授权且就绪的直连节点（未隐藏）和两跳线路；两跳线路直接使用入口地址、入口 WS 路径和该用户的派生 UUID，无需客户端链式代理功能。Shadowrocket 分流规则使用客户端自带的「配置/默认规则」即可。
+
 ## Mihomo / Clash Meta
 
-将 `./proxyctl links [--user alice]` 输出的 `/<token>/clash` URL 导入支持 VLESS、WS、TLS、classical rule-provider 的 Mihomo 客户端。不是泛称支持旧 Clash。每个节点使用自身地址与 WS Host；域名节点使用自身 servername，纯 IP 节点使用 IP SAN 验证，不发送域名 SNI。不要关闭 TLS 验证。客户端要能直连域名解析及订阅中心的规则镜像。
+将 `./proxyctl links [--user alice]` 输出的通用订阅 `/<token>/sub` 或固定 `/<token>/clash` URL 导入支持 VLESS、WS、TLS、classical rule-provider 的 Mihomo 客户端。不是泛称支持旧 Clash。每个节点使用自身地址与 WS Host；域名节点使用自身 servername，纯 IP 节点使用 IP SAN 验证，不发送域名 SNI。不要关闭 TLS 验证。客户端要能直连域名解析及订阅中心的规则镜像。
 
 启动后确认 VPS 策略可选择每个已就绪节点、七个源规则资源刷新成功。测试私网/Apple/国内直连，Google 等已知代理域名和 `api.ip.sb`、`ipapi.co`、`api.ipapi.is`、`ipwho.is` 走 VPS。使用其他网络或外部设备复核，服务器自测不能代表用户运营商可达。
 

@@ -4,8 +4,16 @@ import re
 
 TOKEN_PATTERN = r"[0-9a-f]{48}"
 RULE_NAMES = ('force-proxy', 'bootstrap', 'private', 'lancidr', 'apple', 'icloud', 'proxy', 'direct', 'cncidr')
+UNIVERSAL_SUFFIX = 'sub'
+UNIVERSAL_PATTERN = r'^/(' + TOKEN_PATTERN + r')/' + UNIVERSAL_SUFFIX + r'$'
+UNIVERSAL_QUERY_CLASH = r'(?i)^target=(clash|mihomo)$'
+UNIVERSAL_QUERY_BASE64 = r'(?i)^target=(base64|shadowrocket|v2ray|v2rayn|uri)$'
+UNIVERSAL_QUERY_ALLOWED = r'(?i)^target=(clash|mihomo|base64|shadowrocket|v2ray|v2rayn|uri)$'
+UNIVERSAL_UA_CLASH = r'(?i)(clash|mihomo|stash)'
 LINKS = (
-    ('clash', 'Mihomo / Clash Meta'),
+    ('sub', '通用订阅（Clash / Mihomo / Shadowrocket / v2rayN；支持 ?target=clash|base64）'),
+    ('clash', 'Mihomo / Clash Meta（兼容固定链接）'),
+    ('base64', 'Shadowrocket / v2rayN Base64（固定链接）'),
     ('quantumult-x', 'Quantumult X 完整配置（配置文件导入）'),
     ('quantumult-x/nodes', 'Quantumult X 节点（server_remote）'),
     ('quantumult-x/rules', 'Quantumult X 受管规则（filter_remote；需完整配置的 VPS 策略）'),
@@ -19,7 +27,14 @@ ASSETS = (
     ('quantumult-x/rules', 'qx/rules.list', 'text/plain'),
 ) + tuple(('rules/' + name, 'rules/' + name + '.yaml', 'application/yaml') for name in RULE_NAMES) + (
     ('quantumult-x/rules-portable', 'qx/rules-portable.list', 'text/plain'),
+    ('base64', 'base64.txt', 'text/plain'),
 )
+
+
+def universal_path(token):
+    if not re.fullmatch(TOKEN_PATTERN, token):
+        raise ValueError('invalid subscription token')
+    return '/' + token + '/' + UNIVERSAL_SUFFIX
 
 
 def asset_paths(token):
@@ -36,6 +51,7 @@ def canonical_path(token, suffix):
 
 def labelled_paths(token):
     paths = {path.removeprefix('/' + token + '/'): path for path, _, _ in asset_paths(token)}
+    paths[UNIVERSAL_SUFFIX] = universal_path(token)
     return [(label, paths[suffix]) for suffix, label in LINKS]
 
 

@@ -1,9 +1,21 @@
 """Pure renderers: never read state or perform network requests."""
+import base64
 import json
+from urllib.parse import quote, urlencode
 
 from . import access, chains
 from .model import POLICY, SOURCES, Settings, groups, subscription_endpoint
-from .routes import ASSET_PATTERN, PUBLIC_PATTERN, RULE_NAMES, canonical_path, caddy_rewrites
+from .routes import (
+    ASSET_PATTERN,
+    PUBLIC_PATTERN,
+    RULE_NAMES,
+    UNIVERSAL_PATTERN,
+    UNIVERSAL_QUERY_ALLOWED,
+    UNIVERSAL_QUERY_CLASH,
+    UNIVERSAL_UA_CLASH,
+    caddy_rewrites,
+    canonical_path,
+)
 
 DOMESTIC_DOH = ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]
 OVERSEAS_DOH = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
@@ -79,6 +91,76 @@ def xray(state):
     return encoded(config)
 
 
+def _profile_interval_hours(settings):
+    return str(max(1, settings.interval // 3600))
+
+
+def _caddy_asset_handler(settings):
+    hours = _profile_interval_hours(settings)
+    return f"""        root * /srv/public/current
+        route {{
+{caddy_rewrites()}        header Cache-Control "no-store"
+        header X-Content-Type-Options "nosniff"
+        header Referrer-Policy "no-referrer"
+        @yaml path *.yaml
+        header @yaml Content-Type "application/yaml; charset=utf-8"
+        @text path *.txt *.conf *.list
+        header @text Content-Type "text/plain; charset=utf-8"
+        @clash_sub path /sub/*/clash.yaml
+        header @clash_sub profile-update-interval "{hours}"
+        header @clash_sub Content-Disposition `attachment; filename="proxy-stack.yaml"`
+        @base64_sub path /sub/*/base64.txt
+        header @base64_sub profile-update-interval "{hours}"
+        header @base64_sub Content-Disposition `attachment; filename="proxy-stack"`
+        file_server
+        }}
+"""
+
+
+def _caddy_universal_matcher():
+    return f"""    @universal {{
+        method GET HEAD
+        path_regexp universal {UNIVERSAL_PATTERN}
+        expression `!{{http.request.orig_uri}}.contains("?") || {{http.request.uri.query}}.matches("{UNIVERSAL_QUERY_ALLOWED}")`
+    }}"""
+
+
+def _caddy_universal_branch(target_file, content_type, filename, hours):
+    return f"""            route {{
+                rewrite * /sub/{{re.universal.1}}/{target_file}
+                header Cache-Control "no-store"
+                header X-Content-Type-Options "nosniff"
+                header Referrer-Policy "no-referrer"
+                header Vary "User-Agent"
+                header Content-Type "{content_type}"
+                header profile-update-interval "{hours}"
+                header Content-Disposition `attachment; filename="{filename}"`
+                file_server
+            }}"""
+
+
+def _caddy_universal_handler(settings):
+    hours = _profile_interval_hours(settings)
+    clash_branch = _caddy_universal_branch("clash.yaml", "application/yaml; charset=utf-8", "proxy-stack.yaml", hours)
+    base64_branch = _caddy_universal_branch("base64.txt", "text/plain; charset=utf-8", "proxy-stack", hours)
+    return f"""        root * /srv/public/current
+        @u_target_clash expression `{{http.request.uri.query}}.matches("{UNIVERSAL_QUERY_CLASH}")`
+        @u_ua_clash {{
+            expression `!{{http.request.orig_uri}}.contains("?")`
+            header_regexp User-Agent {UNIVERSAL_UA_CLASH}
+        }}
+        handle @u_target_clash {{
+{clash_branch}
+        }}
+        handle @u_ua_clash {{
+{clash_branch}
+        }}
+        handle {{
+{base64_branch}
+        }}
+"""
+
+
 def caddy(settings, state, external=False):
     site = ":8080" if external else settings.host + ":" + str(settings.port)
     global_options = "{\n    admin off\n    log default {\n        exclude http.log.access http.log.error\n    }\n"
@@ -89,7 +171,7 @@ def caddy(settings, state, external=False):
     global_options += "}\n"
     result = global_options + f"""
 {site} {{
-{ip_tls(settings) if not external else ""}    @unsafe expression `{{http.request.orig_uri}}.contains("%") || {{http.request.orig_uri}}.contains("..") || {{http.request.orig_uri}}.contains("//") || {{http.request.orig_uri}}.contains("/./") || {{http.request.orig_uri}}.contains("?")`
+{ip_tls(settings) if not external else ""}    @unsafe expression `{{http.request.orig_uri}}.contains("%") || {{http.request.orig_uri}}.contains("..") || {{http.request.orig_uri}}.contains("//") || {{http.request.orig_uri}}.contains("/./")`
     route {{
     handle @unsafe {{
         respond "Not found" 404
@@ -116,20 +198,13 @@ def caddy(settings, state, external=False):
     @asset {{
         method GET HEAD
         path_regexp asset {PUBLIC_PATTERN}
+        expression `!{{http.request.orig_uri}}.contains("?")`
     }}
     handle @asset {{
-        root * /srv/public/current
-        route {{
-{caddy_rewrites()}        header Cache-Control "no-store"
-        header X-Content-Type-Options "nosniff"
-        header Referrer-Policy "no-referrer"
-        @yaml path *.yaml
-        header @yaml Content-Type "application/yaml; charset=utf-8"
-        @text path *.txt *.conf *.list
-        header @text Content-Type "text/plain; charset=utf-8"
-        file_server
-        }}
-    }}
+{_caddy_asset_handler(settings)}    }}
+{_caddy_universal_matcher()}
+    handle @universal {{
+{_caddy_universal_handler(settings)}    }}
     handle {{
         respond "Not found" 404
     }}
@@ -176,13 +251,12 @@ def ready_nodes(settings, state):
             if chains.ready(node) and node.get("publish", True)]
 
 
-def client_nodes(settings, state, user, name=None):
-    """Selectable physical and two-hop lines shared with the completion probe."""
+def client_lines(settings, state, user, name=None):
+    """Authorized, ready physical and two-hop lines shared across all client formats."""
     if name is None:
         name = next((k for k, v in state.get("users", {}).items() if v is user or v.get("uuid") == user.get("uuid")), None)
     allowed_nodes = access.user_direct_nodes(state, name, user)
     allowed_chains = access.user_chains(state, name, user)
-    nodes, qx_nodes = [], []
     lines = []
     for node_id, node in state["nodes"].items():
         if node_id in allowed_nodes and chains.ready(node) and node.get("publish", True):
@@ -194,6 +268,34 @@ def client_nodes(settings, state, user, name=None):
         if chains.ready(entry) and chains.ready(exit_node):
             endpoint = Settings(**dict(entry['settings'], node_name=chain['name']))
             lines.append((endpoint, entry['ws_path'], chains.credential(user['uuid'], chain['id'])))
+    return lines
+
+
+def vless_uri(endpoint, path, identity):
+    """Standard VLESS/WSS/TLS share URI compatible with Shadowrocket, v2rayN, v2rayNG and Karing."""
+    params = [
+        ("encryption", "none"),
+        ("security", "tls"),
+        ("type", "ws"),
+        ("host", endpoint.host),
+        ("path", path),
+    ]
+    if not endpoint.ip:
+        params.append(("sni", endpoint.domain))
+    query = urlencode(params, quote_via=quote)
+    remark = quote(endpoint.node_name, safe="")
+    return f"vless://{identity}@{endpoint.host}:{endpoint.port}?{query}#{remark}"
+
+
+def base64_subscription(lines):
+    uris = [vless_uri(endpoint, path, identity) for endpoint, path, identity in lines]
+    if not uris:
+        return ""
+    return base64.b64encode("\n".join(uris).encode("utf-8")).decode("ascii")
+
+
+def _render_client_nodes(lines):
+    nodes, qx_nodes = [], []
     for endpoint, path, identity in lines:
         node = {"name": endpoint.node_name, "type": "vless", "server": endpoint.domain,
                 "port": endpoint.port, "uuid": identity, "network": "ws", "tls": True,
@@ -206,6 +308,11 @@ def client_nodes(settings, state, user, name=None):
                         "obfs=wss, " + (f"obfs-host={endpoint.domain}, " if not endpoint.ip else "") +
                         f"obfs-uri={path}, tls-verification=true, fast-open=false, udp-relay=false, tag={endpoint.node_name}\n")
     return nodes, qx_nodes
+
+
+def client_nodes(settings, state, user, name=None):
+    """Selectable physical and two-hop lines shared with the completion probe."""
+    return _render_client_nodes(client_lines(settings, state, user, name))
 
 
 def user_endpoints(settings, state, user, name):
@@ -290,7 +397,8 @@ def public_files(settings, state, cache):
             return subscription.origin + canonical_path(user["token"], suffix)
         sub_origin, reachable = user_endpoints(settings, state, user, user_name)
         user_bootstrap = _bootstrap_rules(sub_origin, reachable)
-        nodes, qx_nodes = client_nodes(settings, state, user, user_name)
+        lines = client_lines(settings, state, user, user_name)
+        nodes, qx_nodes = _render_client_nodes(lines)
         names = [node["name"] for node in nodes]
         mihomo_rules = mihomo_head + _mihomo_inline(user_bootstrap) + mihomo_tail
         clash = {"mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "warning", "ipv6": False,
@@ -300,6 +408,7 @@ def public_files(settings, state, cache):
                                              "url": url("rules/" + name + ".yaml"), "path": "./rules/" + name + ".yaml"} for name, _ in shared_routing if name in SOURCES},
                  "rules": mihomo_rules + ["MATCH," + POLICY]}
         files[base + "clash.yaml"] = encoded(clash)
+        files[base + "base64.txt"] = base64_subscription(lines)
         for name, content in shared_providers.items():
             files[base + "rules/" + name + ".yaml"] = content
         files[base + "rules/bootstrap.yaml"] = yaml_payload(r.clash() for r in user_bootstrap + inline_private_rules)
@@ -366,21 +475,12 @@ def subscription_site(endpoint, upstream=None, identity=None):
             }}
         }}
 """
+        universal_handler = handler
     else:
-        handler = f"""        root * /srv/public/current
-        route {{
-{caddy_rewrites()}        header Cache-Control "no-store"
-        header X-Content-Type-Options "nosniff"
-        header Referrer-Policy "no-referrer"
-        @yaml path *.yaml
-        header @yaml Content-Type "application/yaml; charset=utf-8"
-        @text path *.txt *.conf *.list
-        header @text Content-Type "text/plain; charset=utf-8"
-        file_server
-        }}
-"""
+        handler = _caddy_asset_handler(endpoint)
+        universal_handler = _caddy_universal_handler(endpoint)
     text = f"""{endpoint.host}:{endpoint.port} {{
-    @unsafe expression `{{http.request.orig_uri}}.contains("%") || {{http.request.orig_uri}}.contains("..") || {{http.request.orig_uri}}.contains("//") || {{http.request.orig_uri}}.contains("/./") || {{http.request.orig_uri}}.contains("?")`
+    @unsafe expression `{{http.request.orig_uri}}.contains("%") || {{http.request.orig_uri}}.contains("..") || {{http.request.orig_uri}}.contains("//") || {{http.request.orig_uri}}.contains("/./")`
     route {{
     handle @unsafe {{
         respond "Not found" 404
@@ -388,9 +488,13 @@ def subscription_site(endpoint, upstream=None, identity=None):
     @subscription {{
         method GET HEAD
         path_regexp subscription {PUBLIC_PATTERN}
+        expression `!{{http.request.orig_uri}}.contains("?")`
     }}
     handle @subscription {{
 {handler}    }}
+{_caddy_universal_matcher()}
+    handle @universal {{
+{universal_handler}    }}
     handle {{
         respond "Not found" 404
     }}
