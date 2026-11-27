@@ -1,7 +1,7 @@
 """Pure renderers: never read state or perform network requests."""
 import json
 
-from . import chains
+from . import access, chains
 from .model import POLICY, SOURCES, Settings, groups, subscription_endpoint
 from .routes import ASSET_PATTERN, PUBLIC_PATTERN, RULE_NAMES, canonical_path, caddy_rewrites
 
@@ -44,17 +44,18 @@ def xray(state):
             client['email'] = client['id'] + '@direct'
             direct.append(client['email'])
         config['inbounds'][0]['tag'] = 'managed'
-        routing = [{'type': 'field', 'user': direct, 'outboundTag': 'direct'}]
+        routing = [{'type': 'field', 'user': direct, 'outboundTag': 'direct'}] if direct else []
         for route in routes:
             endpoint = Settings(route['exit']['domain'], 'Exit', port=route['exit']['port'])
-            for user in state['users'].values():
-                ident = chains.credential(user['uuid'], route['id'])
+            route_users = route['users'] if 'users' in route else [user['uuid'] for user in state['users'].values()]
+            for user_uuid in route_users:
+                ident = chains.credential(user_uuid, route['id'])
                 email = ident + '@chain'
                 clients.append({'id': ident, 'email': email})
                 config['outbounds'].append({
                     'tag': ident, 'protocol': 'vless',
                     'settings': {'vnext': [{'address': endpoint.domain, 'port': endpoint.port,
-                                           'users': [{'id': user['uuid'], 'encryption': 'none'}]}]},
+                                           'users': [{'id': user_uuid, 'encryption': 'none'}]}]},
                     'streamSettings': {'network': 'ws', 'security': 'tls',
                                        'tlsSettings': {'serverName': endpoint.domain, 'allowInsecure': False},
                                        'wsSettings': {'path': route['exit']['ws_path'], 'headers': {'Host': endpoint.host}}}})
@@ -162,12 +163,20 @@ def ready_nodes(settings, state):
             if chains.ready(node) and node.get("publish", True)]
 
 
-def client_nodes(settings, state, user):
+def client_nodes(settings, state, user, name=None):
     """Selectable physical and two-hop lines shared with the completion probe."""
-    available = ready_nodes(settings, state)
+    if name is None:
+        name = next((k for k, v in state.get("users", {}).items() if v is user or v.get("uuid") == user.get("uuid")), None)
+    allowed_nodes = access.user_direct_nodes(state, name, user)
+    allowed_chains = access.user_chains(state, name, user)
     nodes, qx_nodes = [], []
-    lines = [(endpoint, path, user['uuid']) for endpoint, path in available]
-    for chain in state.get('chains', {}).values():
+    lines = []
+    for node_id, node in state["nodes"].items():
+        if node_id in allowed_nodes and chains.ready(node) and node.get("publish", True):
+            lines.append((Settings(**node["settings"]), node["ws_path"], user["uuid"]))
+    for ident, chain in state.get('chains', {}).items():
+        if ident not in allowed_chains:
+            continue
         entry, exit_node = (state['nodes'][chain[k]] for k in ('entry', 'exit'))
         if chains.ready(entry) and chains.ready(exit_node):
             endpoint = Settings(**dict(entry['settings'], node_name=chain['name']))
@@ -186,51 +195,108 @@ def client_nodes(settings, state, user):
     return nodes, qx_nodes
 
 
-def public_files(settings, state, cache):
-    endpoints = [Settings(**n["settings"]) for n in state.get("nodes", {}).values() if n.get("enabled")]
+def user_endpoints(settings, state, user, name):
+    """Subscription origin plus endpoints reachable by this user's authorized enabled lines."""
     subscription = subscription_endpoint(state) if state.get("subscription") else settings
-    if subscription.domain != settings.domain:
-        endpoints.append(subscription)
-    routing = groups(settings, cache["lists"], endpoints)
-    files = {}
-    # Keep all nine existing URLs and their classical payload format for cached
-    # configurations. New full configs use seven source providers plus inline
-    # safety rules; preserve schema/type at existing provider URLs.
-    legacy = dict(routing)
-    legacy["bootstrap"] = legacy["bootstrap"] + legacy["inline-private"]
-    legacy["direct"] = legacy["cn"] + legacy["direct"]
-    providers = {name: encoded({"payload": [r.clash() for r in legacy[name]]}) for name in RULE_NAMES}
-    inline_prefix = [r for name, entries in routing if name in ("force-proxy", "bootstrap", "inline-private") for r in entries]
-    mihomo_rules = []
-    for name, entries in routing:
+    allowed_nodes = access.user_direct_nodes(state, name, user)
+    allowed_chains = access.user_chains(state, name, user)
+    endpoints = []
+    seen = set()
+
+    def add(endpoint):
+        key = (endpoint.domain, endpoint.port)
+        if key not in seen:
+            seen.add(key)
+            endpoints.append(endpoint)
+
+    for node_id, node in state.get("nodes", {}).items():
+        if node_id in allowed_nodes and node.get("enabled") and node.get("publish", True):
+            add(Settings(**node["settings"]))
+    for ident, chain in state.get("chains", {}).items():
+        if ident not in allowed_chains:
+            continue
+        entry, exit_node = state["nodes"][chain["entry"]], state["nodes"][chain["exit"]]
+        if entry.get("enabled") and exit_node.get("enabled"):
+            add(Settings(**entry["settings"]))
+    return subscription, endpoints
+
+
+def _bootstrap_rules(subscription, endpoints):
+    from .model import Rule
+    rules_list = []
+    for endpoint in [subscription, *endpoints]:
+        address = endpoint.ip
+        rule = (Rule("ip4" if address.version == 4 else "ip6", str(address) + ("/32" if address.version == 4 else "/128"), "DIRECT", True)
+                if address else Rule("exact", endpoint.domain, "DIRECT"))
+        if rule not in rules_list:
+            rules_list.append(rule)
+    return rules_list + [Rule("exact", "localhost", "DIRECT"), Rule("suffix", "local", "DIRECT"), Rule("suffix", "lan", "DIRECT")]
+
+
+def _mihomo_inline(entries):
+    result = []
+    for rule in entries:
+        kind, value, *options = rule.clash().split(",")
+        result.append(",".join([kind, value, rule.policy, *options]))
+    return result
+
+
+def public_files(settings, state, cache):
+    subscription = subscription_endpoint(state) if state.get("subscription") else settings
+    shared_routing = groups(subscription, cache["lists"], ())
+    shared_map = dict(shared_routing)
+    # Precompute all user-independent providers and QX rule slices once so large
+    # upstream lists are never re-processed per user.
+    legacy_shared = dict(shared_map)
+    legacy_shared["direct"] = legacy_shared["cn"] + legacy_shared["direct"]
+    shared_providers = {name: encoded({"payload": [r.clash() for r in legacy_shared[name]]})
+                        for name in RULE_NAMES if name != "bootstrap"}
+    force_proxy_rules = shared_map["force-proxy"]
+    inline_private_rules = shared_map["inline-private"]
+    mihomo_head = _mihomo_inline(force_proxy_rules)
+    mihomo_tail = []
+    for name, entries in shared_routing:
+        if name in ("force-proxy", "bootstrap"):
+            continue
         if name in SOURCES:
-            mihomo_rules.append("RULE-SET," + name + "," + (POLICY if name == "proxy" else "DIRECT")
-                                + (",no-resolve" if name == "lancidr" else ""))
+            mihomo_tail.append("RULE-SET," + name + "," + (POLICY if name == "proxy" else "DIRECT")
+                               + (",no-resolve" if name == "lancidr" else ""))
         else:
-            for rule in entries:
-                kind, value, *options = rule.clash().split(",")
-                mihomo_rules.append(",".join([kind, value, rule.policy, *options]))
-    qx_rules = "\n".join(r.qx().replace(", DIRECT", ", direct") for _, rules in routing for r in rules) + "\n"
-    qx_portable = "\n".join(r.qx().rsplit(", ", 1)[0] + (", proxy" if r.policy == POLICY else ", direct")
-                            for _, rules in routing for r in rules) + "\n"
-    for user in state["users"].values():
+            mihomo_tail.extend(_mihomo_inline(entries))
+    qx_head = "\n".join(r.qx().replace(", DIRECT", ", direct") for r in force_proxy_rules)
+    qx_portable_head = "\n".join(r.qx().rsplit(", ", 1)[0] + (", proxy" if r.policy == POLICY else ", direct")
+                                 for r in force_proxy_rules)
+    tail_rules = [r for name, entries in shared_routing if name not in ("force-proxy", "bootstrap") for r in entries]
+    qx_tail = "\n".join(r.qx().replace(", DIRECT", ", direct") for r in tail_rules)
+    qx_portable_tail = "\n".join(r.qx().rsplit(", ", 1)[0] + (", proxy" if r.policy == POLICY else ", direct")
+                                 for r in tail_rules)
+    files = {}
+    for user_name, user in state["users"].items():
         base = "sub/" + user["token"] + "/"
         def url(suffix):
             return subscription.origin + canonical_path(user["token"], suffix)
-        nodes, qx_nodes = client_nodes(settings, state, user)
+        sub_origin, reachable = user_endpoints(settings, state, user, user_name)
+        user_bootstrap = _bootstrap_rules(sub_origin, reachable)
+        nodes, qx_nodes = client_nodes(settings, state, user, user_name)
         names = [node["name"] for node in nodes]
+        mihomo_rules = mihomo_head + _mihomo_inline(user_bootstrap) + mihomo_tail
         clash = {"mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "warning", "ipv6": False,
-                 "dns": mihomo_dns(settings, endpoints),
+                 "dns": mihomo_dns(sub_origin, reachable),
                  "proxies": nodes, "proxy-groups": [{"name": POLICY, "type": "select", "proxies": names or ["REJECT"]}],
                  "rule-providers": {name: {"type": "http", "behavior": "classical", "format": "yaml", "interval": 86400,
-                                             "url": url("rules/" + name + ".yaml"), "path": "./rules/" + name + ".yaml"} for name, _ in routing if name in SOURCES},
+                                             "url": url("rules/" + name + ".yaml"), "path": "./rules/" + name + ".yaml"} for name, _ in shared_routing if name in SOURCES},
                  "rules": mihomo_rules + ["MATCH," + POLICY]}
         files[base + "clash.yaml"] = encoded(clash)
-        for name, content in providers.items():
+        for name, content in shared_providers.items():
             files[base + "rules/" + name + ".yaml"] = content
+        files[base + "rules/bootstrap.yaml"] = encoded({"payload": [r.clash() for r in user_bootstrap + inline_private_rules]})
+        qx_bootstrap = "\n".join(r.qx().replace(", DIRECT", ", direct") for r in user_bootstrap)
+        qx_portable_bootstrap = "\n".join(r.qx().rsplit(", ", 1)[0] + (", proxy" if r.policy == POLICY else ", direct")
+                                          for r in user_bootstrap)
+        inline_prefix = force_proxy_rules + user_bootstrap + inline_private_rules
         files[base + "qx/nodes.txt"] = "".join(qx_nodes)
-        files[base + "qx/rules.list"] = qx_rules
-        files[base + "qx/rules-portable.list"] = qx_portable
+        files[base + "qx/rules.list"] = qx_head + "\n" + qx_bootstrap + "\n" + qx_tail + "\n"
+        files[base + "qx/rules-portable.list"] = qx_portable_head + "\n" + qx_portable_bootstrap + "\n" + qx_portable_tail + "\n"
         files[base + "qx/full.conf"] = f"""# proxy-stack v1.0.0; Quantumult X native iOS import remains UNVERIFIED.
 # Rules: {cache['quality']}; URLs below are private credentials.
 # No ready nodes means normally proxied traffic is REJECTED.

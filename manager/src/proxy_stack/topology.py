@@ -53,3 +53,17 @@ def invalidate(state):
         if node['enabled']:
             node['desired'] = state['generation']
             node['ready'] = False
+
+
+def invalidate_nodes(state, identifiers):
+    active = [ident for ident in identifiers if ident in state['nodes'] and state['nodes'][ident]['enabled']]
+    if active:
+        state['generation'] += 1
+        for ident in active:
+            node = state['nodes'][ident]
+            node['desired'], node['ready'] = state['generation'], False
+
+
+def invalidate_changed(before, after):
+    from . import access
+    invalidate_nodes(after, access.affected_nodes(before, after))

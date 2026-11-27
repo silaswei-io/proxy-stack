@@ -148,9 +148,21 @@ def main(argv=None):
     chain_add.add_argument("--name", required=True)
     chain_add.add_argument("--entry", required=True)
     chain_add.add_argument("--exit", required=True)
-    user = sub.add_parser("user")
-    user.add_argument("action", choices=("add", "revoke"))
-    user.add_argument("name", type=username)
+    user = sub.add_parser("user", help="manage users and per-user node/chain access on the hub")
+    user_sub = user.add_subparsers(dest="action", required=True)
+    user_sub.add_parser("list")
+    user_access = user_sub.add_parser("access")
+    user_access.add_argument("name", type=username)
+    user_revoke = user_sub.add_parser("revoke")
+    user_revoke.add_argument("name", type=username)
+    for action_name in ("add", "grant", "deny", "set"):
+        action_parser = user_sub.add_parser(action_name)
+        action_parser.add_argument("name", type=username)
+        action_parser.add_argument("--node", action="append", default=[], metavar="NODE_ID")
+        action_parser.add_argument("--chain", action="append", default=[], metavar="CHAIN_ID")
+        action_parser.add_argument("--all", action="store_true")
+        if action_name == "set":
+            action_parser.add_argument("--none", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "domain-helper":
         from .domains import helper_zip
@@ -186,8 +198,23 @@ def main(argv=None):
             store.init(Settings.from_env())
             print("Initialized; credentials preserved. Run links explicitly to display private URLs.")
         elif args.command == "user":
-            store.mutate_user(args.action, args.name)
-            print("User configuration published; runtimes will apply and acknowledge. Check node list for pending/synced/offline.")
+            if args.action == "list":
+                print(json.dumps(store.user_list(), ensure_ascii=False))
+            elif args.action == "access":
+                print(json.dumps(store.user_access(args.name), ensure_ascii=False))
+            else:
+                store.mutate_user(
+                    args.action,
+                    args.name,
+                    nodes=getattr(args, "node", ()),
+                    chains=getattr(args, "chain", ()),
+                    all_access=getattr(args, "all", False),
+                    none_access=getattr(args, "none", False),
+                )
+                if args.action == "add" and not args.all and not args.node and not args.chain:
+                    print("User added with empty restricted scope (grant access with 'user grant' or 'user set'); configuration published. Check node list for pending/synced/offline.")
+                else:
+                    print("User configuration published; runtimes will apply and acknowledge. Check node list for pending/synced/offline.")
         elif args.command == "update-rules":
             store.update()
             print("Rules refreshed; credentials and Xray configuration unchanged.")

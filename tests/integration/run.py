@@ -274,8 +274,8 @@ def main():
             original = (data / "model/state.json").read_bytes()
             manager("init")
             assert (data / "model/state.json").read_bytes() == original
-            manager("user", "add", "alice")
-            manager("user", "add", "bob")
+            manager("user", "add", "alice", "--all")
+            manager("user", "add", "bob", "--all")
             state = json.loads((data / "model/state.json").read_text())
             mihomo = root / "mihomo"
             owner_dir = (data / "public/current/sub" / state["users"]["owner"]["token"])

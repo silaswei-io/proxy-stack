@@ -129,8 +129,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.store.model.stat().st_mode & 0o777, 0o700)
 
     def test_independent_friends_and_revocation_removes_all_files(self):
-        self.store.mutate_user("add", "alice")
-        self.store.mutate_user("add", "bob")
+        self.store.mutate_user("add", "alice", all_access=True)
+        self.store.mutate_user("add", "bob", all_access=True)
         state = self.store.state()
         self.assertEqual(state["users"]["owner"], self.state["users"]["owner"])
         self.assertNotEqual(state["users"]["alice"], state["users"]["bob"])

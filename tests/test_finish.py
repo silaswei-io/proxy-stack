@@ -216,7 +216,7 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assert_private(output)
         self.ack()
-        self.store.mutate_user('add', 'alice')
+        self.store.mutate_user('add', 'alice', all_access=True)
         self.assertEqual(self.run_finish()[0], 1)
         self.ack()
         Hub(self.store).remove('local')

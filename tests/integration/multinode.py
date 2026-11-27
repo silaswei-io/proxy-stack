@@ -246,8 +246,8 @@ os.execv('/usr/local/bin/xray',['xray']+args)
         mihomo_egress(i)
     print('PASS: actual Mihomo -> verified TLS/WSS/VLESS -> each node -> origin, source IP proves node egress', flush=True)
 
-    manager(0, 'user', 'add', 'alice')
-    manager(0, 'user', 'add', 'bob')
+    manager(0, 'user', 'add', 'alice', '--all')
+    manager(0, 'user', 'add', 'bob', '--all')
     until(lambda: all(n['status'] == 'synced' and n['acknowledged'] == 3 for n in statuses()), 'friend credentials not applied on each node')
     state = json.loads((data[0] / 'model/state.json').read_text())
     alice, bob = state['users']['alice'], state['users']['bob']
@@ -387,6 +387,183 @@ os.execv('/usr/local/bin/xray',['xray']+args)
         raise AssertionError('removed line accepted')
     assert all((directory / ('Caddyfile' + str(i))).read_bytes() == gateway_configs[i] for i in range(3))
     print('PASS: managed generated Mihomo/QX two-hop lines, native Xray validation, per-user exit identities, entry/exit source IP, exit failure without fallback, revoke/remove without gateway changes', flush=True)
+
+    # End-to-end per-user ACL & customized subscription verification with 3 physical nodes:
+    # node1 = entry, node2 = exit1, node3 = exit2.
+    domains.append('node3.example.com')
+    names.append('Node Three')
+    data.append(directory / 'data3')
+    data[3].mkdir()
+    (directory / 'cert3').mkdir()
+    manager(3, 'init')
+    certs3 = directory / 'cert3'
+    shutil.copytree(directory / 'cert0/caddy/pki', certs3 / 'caddy/pki')
+    prod3 = (data[3] / 'runtime/caddy/Caddyfile').read_text()
+    text3 = prod3.replace('{\n', '{\n    skip_install_trust\n', 1)
+    text3 = text3.replace(domains[3] + ':8443 {', domains[3] + ':8443 {\n    tls internal')
+    text3 = text3.replace('hub:8090', api + ':8090')
+    text3 = text3.replace('xray:10000', prefix + 'runtime3:10000')
+    caddyfile3 = directory / 'Caddyfile3'
+    caddyfile3.write_text(text3)
+    gateway3 = prefix + 'gateway3'
+    gateways.append(gateway3)
+    containers.append(gateway3)
+    docker('run', '-d', '--name', gateway3, '--network', network, '--network-alias', domains[3],
+           '--read-only', '--cap-drop=ALL', '--cap-add=NET_BIND_SERVICE', '-p', '127.0.0.1::8443',
+           '-v', f'{caddyfile3}:/etc/caddy/Caddyfile:ro', '-v', f'{data[3] / "public"}:/srv/public:ro',
+           '-v', f'{certs3}:/data', '--tmpfs', '/config', CADDY)
+    until(lambda: (certs3 / 'caddy/pki/authorities/local/root.crt').exists(), 'node3 CA not ready')
+    ports.append(int(json.loads(docker('inspect', gateway3))[0]['NetworkSettings']['Ports']['8443/tcp'][0]['HostPort']))
+    code3 = manager(0, 'node', 'code').strip()
+    manager(3, 'node', 'join', input_text=code3 + '\n')
+    third_id = json.loads((data[3] / 'model/peer.json').read_text())['id']
+    runtime3 = prefix + 'runtime3'
+    containers.append(runtime3)
+    runtimes.append(start_runtime(3))
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'third supervised node not synchronized')
+    manager(0, 'chain', 'add', 'usa1', '--name', 'Exit1 via Entry', '--entry', first_id, '--exit', second_id)
+    manager(0, 'chain', 'add', 'usa2', '--name', 'Exit2 via Entry', '--entry', first_id, '--exit', third_id)
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'both ACL chains not synchronized')
+
+    # 1. Restricted friend with ONLY entry -> exit2 (usa2).
+    exit1_gen_before = next(n['desired'] for n in statuses() if n['id'] == second_id)
+    manager(0, 'user', 'add', 'scoped', '--chain', 'usa2')
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'scoped user ACL not synchronized')
+    assert next(n['desired'] for n in statuses() if n['id'] == second_id) == exit1_gen_before
+    state = json.loads((data[0] / 'model/state.json').read_text())
+    scoped = state['users']['scoped']
+    usa1_id = state['chains']['usa1']['id']
+    usa2_id = state['chains']['usa2']['id']
+    scoped_clash = json.loads(https(0, '/' + scoped['token'] + '/clash')[1])
+    assert [p['name'] for p in scoped_clash['proxies']] == ['Exit2 via Entry']
+    assert scoped_clash['proxy-groups'][0]['proxies'] == ['Exit2 via Entry']
+    for asset_suffix in ('clash', 'quantumult-x', 'quantumult-x/nodes', 'quantumult-x/rules',
+                         'quantumult-x/rules-portable', 'rules/bootstrap'):
+        body = https(0, '/' + scoped['token'] + '/' + asset_suffix)[1].decode()
+        assert 'node2.example.com' not in body, asset_suffix
+        assert 'node3.example.com' not in body, asset_suffix
+        assert scoped['uuid'] not in body, asset_suffix
+    # Mihomo egress as scoped through entry -> exit2 proves exit2 source IP.
+    scoped_mihomo_cfg = dict(scoped_clash, **{'mixed-port': 7890, 'allow-lan': True, 'external-controller': '0.0.0.0:9090',
+                                              'dns': {'enable': False}, 'rules': ['MATCH,VPS']})
+    (mihomo_dir / 'scoped.yaml').write_text(json.dumps(scoped_mihomo_cfg))
+    conn = http.client.HTTPConnection('127.0.0.1', control_port, timeout=5)
+    conn.request('PUT', '/configs?force=true', json.dumps({'path': '/root/.config/mihomo/scoped.yaml'}), {'Content-Type': 'application/json'})
+    resp = conn.getresponse()
+    resp.read()
+    assert resp.status == 204
+    conn.close()
+    mihomo_egress(3, 'Exit2 via Entry')
+    # Scoped succeeds with derived usa2 credential, rejected on entry direct, exit1 direct, and entry -> exit1.
+    node1_state = json.loads((data[1] / 'model/state.json').read_text())
+    node2_state = json.loads((data[2] / 'model/state.json').read_text())
+    node3_state = json.loads((data[3] / 'model/state.json').read_text())
+    exit2_ip = json.loads(docker('inspect', runtimes[2]))[0]['NetworkSettings']['Networks'][network]['IPAddress']
+    res = tunnel(ports[1], context, node1_state, {'uuid': credential(scoped['uuid'], usa2_id)}, origin_ip, server_hostname=domains[1])
+    assert ('proxy-stack-egress-ok ' + exit2_ip).encode() in res
+    for idx, nstate, cred, label in (
+        (1, node1_state, scoped, 'entry direct'),
+        (2, node2_state, scoped, 'exit1 direct'),
+        (1, node1_state, {'uuid': credential(scoped['uuid'], usa1_id)}, 'entry -> exit1 chain'),
+    ):
+        try:
+            tunnel(ports[idx], context, nstate, cred, origin_ip, server_hostname=domains[idx])
+        except (OSError, EOFError, ssl.SSLError):
+            pass
+        else:
+            raise AssertionError('scoped user unexpectedly accepted on ' + label)
+
+    # 2. Newly added friend with no grants (least-privilege default).
+    manager(0, 'user', 'add', 'nobody')
+    state = json.loads((data[0] / 'model/state.json').read_text())
+    nobody = state['users']['nobody']
+    nobody_clash = json.loads(https(0, '/' + nobody['token'] + '/clash')[1])
+    assert nobody_clash['proxies'] == []
+    assert nobody_clash['proxy-groups'][0]['proxies'] == ['REJECT']
+    assert b'static = VPS, reject' in https(0, '/' + nobody['token'] + '/quantumult-x')[1]
+    nobody_dir = directory / 'mihomo-nobody'
+    nobody_dir.mkdir()
+    shutil.copytree(data[0] / 'public/current/sub' / nobody['token'] / 'rules', nobody_dir / 'rules')
+    shutil.copyfile(data[0] / 'public/current/sub' / nobody['token'] / 'clash.yaml', nobody_dir / 'config.yaml')
+    docker('run', '--rm', '--network', 'none', '-v', f'{nobody_dir}:/root/.config/mihomo', MIHOMO,
+           '-t', '-d', '/root/.config/mihomo', '-f', '/root/.config/mihomo/config.yaml')
+    for idx, nstate in ((1, node1_state), (2, node2_state), (3, node3_state)):
+        try:
+            tunnel(ports[idx], context, nstate, nobody, origin_ip, server_hostname=domains[idx])
+        except (OSError, EOFError, ssl.SSLError):
+            pass
+        else:
+            raise AssertionError('empty-scope friend accepted on node ' + str(idx))
+
+    # 3. Owner and legacy user (no access field in state.json) both retain full access.
+    manager(0, code=(
+        "from proxy_stack.storage import Store\n"
+        "from proxy_stack.topology import invalidate\n"
+        "s=Store('/data')\n"
+        "with s.locked():\n"
+        "  st=s.state(); st['users']['legacy']=s.credentials(); invalidate(st)\n"
+        "  s.commit(st, s.read(s.cache/'rules.json'), private=True)\n"
+    ))
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'legacy user not synchronized')
+    state = json.loads((data[0] / 'model/state.json').read_text())
+    legacy = state['users']['legacy']
+    assert 'access' not in legacy
+    for check_user in (owner, legacy):
+        cfg = json.loads(https(0, '/' + check_user['token'] + '/clash')[1])
+        assert [p['name'] for p in cfg['proxies']] == ['Node One', 'Node Three', 'Exit1 via Entry', 'Exit2 via Entry']
+    tunnel(ports[1], context, node1_state, legacy, origin_ip, server_hostname=domains[1])
+    tunnel(ports[2], context, node2_state, legacy, origin_ip, server_hostname=domains[2])
+    tunnel(ports[3], context, node3_state, legacy, origin_ip, server_hostname=domains[3])
+    res_l1 = tunnel(ports[1], context, node1_state, {'uuid': credential(legacy['uuid'], usa1_id)}, origin_ip, server_hostname=domains[1])
+    exit1_ip = json.loads(docker('inspect', runtimes[1]))[0]['NetworkSettings']['Networks'][network]['IPAddress']
+    assert ('proxy-stack-egress-ok ' + exit1_ip).encode() in res_l1
+    res_l2 = tunnel(ports[1], context, node1_state, {'uuid': credential(legacy['uuid'], usa2_id)}, origin_ip, server_hostname=domains[1])
+    assert ('proxy-stack-egress-ok ' + exit2_ip).encode() in res_l2
+
+    # 4. Removing and recreating usa2 with the same ident does NOT resurrect scoped's grant.
+    manager(0, 'chain', 'remove', 'usa2')
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'usa2 removal not synchronized')
+    manager(0, 'chain', 'add', 'usa2', '--name', 'Exit2 via Entry', '--entry', first_id, '--exit', third_id)
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'usa2 recreation not synchronized')
+    state = json.loads((data[0] / 'model/state.json').read_text())
+    new_usa2_id = state['chains']['usa2']['id']
+    assert new_usa2_id != usa2_id
+    scoped_after = json.loads(https(0, '/' + scoped['token'] + '/clash')[1])
+    assert scoped_after['proxies'] == [] and scoped_after['proxy-groups'][0]['proxies'] == ['REJECT']
+    for idx, nstate, cred, label in (
+        (1, node1_state, {'uuid': credential(scoped['uuid'], usa2_id)}, 'old usa2 credential'),
+        (1, node1_state, {'uuid': credential(scoped['uuid'], new_usa2_id)}, 'recreated usa2 credential'),
+        (3, node3_state, scoped, 'exit2 direct after chain removal'),
+    ):
+        try:
+            tunnel(ports[idx], context, nstate, cred, origin_ip, server_hostname=domains[idx])
+        except (OSError, EOFError, ssl.SSLError):
+            pass
+        else:
+            raise AssertionError('scoped user unexpectedly accepted on ' + label)
+    res_o2 = tunnel(ports[1], context, node1_state, {'uuid': credential(owner['uuid'], new_usa2_id)}, origin_ip, server_hostname=domains[1])
+    assert ('proxy-stack-egress-ok ' + exit2_ip).encode() in res_o2
+    print('PASS: per-user ACL hard enforcement (entry/exit/chain), zero-leak customized subscriptions, empty default friend, legacy & owner compatibility, non-resurrecting chain recreation', flush=True)
+
+    manager(0, 'chain', 'remove', 'usa1')
+    manager(0, 'chain', 'remove', 'usa2')
+    until(lambda: all(n['status'] == 'synced' for n in statuses()), 'ACL chain cleanup not synchronized')
+    manager(0, 'node', 'remove', third_id)
+    until(lambda: not json.loads((data[3] / 'runtime/node-status.json').read_text())['running'], 'removed node3 still running')
+    manager(0, 'user', 'revoke', 'scoped')
+    manager(0, 'user', 'revoke', 'nobody')
+    manager(0, 'user', 'revoke', 'legacy')
+    until(lambda: all(n['status'] == 'synced' for n in statuses() if n['status'] != 'removed'), 'ACL user cleanup not synchronized')
+    # Restore Mihomo to owner config for remaining assertions.
+    owner_cfg = json.loads(https(0, '/' + token + '/clash')[1])
+    owner_cfg.update({'mixed-port': 7890, 'allow-lan': True, 'external-controller': '0.0.0.0:9090',
+                      'dns': {'enable': False}, 'rules': ['MATCH,VPS']})
+    (mihomo_dir / 'config.yaml').write_text(json.dumps(owner_cfg))
+    conn = http.client.HTTPConnection('127.0.0.1', control_port, timeout=5)
+    conn.request('PUT', '/configs?force=true', json.dumps({'path': '/root/.config/mihomo/config.yaml'}), {'Content-Type': 'application/json'})
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
     manager(0, 'node', 'remove', second_id)
     peer = json.loads((data[2] / 'model/peer.json').read_text())
     auth = {'Authorization': 'Bearer ' + peer['id'] + ':' + peer['token']}

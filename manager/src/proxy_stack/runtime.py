@@ -23,10 +23,13 @@ def validate_desired(data, expected_path):
     if (type(data['generation']) is not int or not 1 <= data['generation'] <= 2**53 or
             type(data['lease_seconds']) is not int or not 10 <= data['lease_seconds'] <= 3600 or
             ws_path(data['ws_path']) != expected_path or not isinstance(data['users'], list) or
-            not 1 <= len(data['users']) <= 128):
+            not 0 <= len(data['users']) <= 128):
         raise ValueError('invalid desired configuration')
     if any(not isinstance(u, str) or str(uuid.UUID(u)) != u for u in data['users']) or len(set(data['users'])) != len(data['users']):
         raise ValueError('invalid desired users')
+    chain_users = sum(len(r['users']) if 'users' in r else len(data['users']) for r in data.get('chains', []))
+    if len(data['users']) + chain_users < 1:
+        raise ValueError('invalid desired configuration')
     return data
 
 

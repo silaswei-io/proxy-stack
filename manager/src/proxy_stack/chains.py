@@ -1,6 +1,7 @@
 """Managed physical two-hop lines; no client-side chaining or peer identities."""
 import uuid
 
+from . import access
 from .model import Settings, TOKEN, username
 from .topology import ws_path
 
@@ -40,15 +41,23 @@ def validate(state):
 
 
 def entry_routes(state, node):
-    """Only the entry's physical exits, never names, peer or subscription tokens."""
+    """Only the entry's physical exits and authorized user UUIDs, never names, peer or subscription tokens."""
+    if not node or not node['enabled']:
+        return []
+    node_id = access.resolve_node_id(state, node)
     result = []
-    for chain in state.get('chains', {}).values():
-        if state['nodes'][chain['entry']] == node and node['enabled']:
+    for ident, chain in state.get('chains', {}).items():
+        if chain['entry'] == node_id:
             exit_node = state['nodes'][chain['exit']]
             if exit_node['enabled']:
+                users = access.chain_users(state, ident)
+                if not users:
+                    continue
                 endpoint = Settings(**exit_node['settings'])
-                result.append({'id': chain['id'], 'exit': {'domain': endpoint.domain, 'port': endpoint.port,
-                                                          'ws_path': exit_node['ws_path']}})
+                result.append({'id': chain['id'],
+                               'exit': {'domain': endpoint.domain, 'port': endpoint.port,
+                                        'ws_path': exit_node['ws_path']},
+                               'users': users})
     return result
 
 
@@ -57,7 +66,7 @@ def validate_routes(routes):
         raise ValueError('invalid chain routes')
     ids, endpoints = set(), set()
     for route in routes:
-        if not isinstance(route, dict) or set(route) != {'id', 'exit'}:
+        if not isinstance(route, dict) or set(route) not in ({'id', 'exit'}, {'id', 'exit', 'users'}):
             raise ValueError('invalid chain route schema')
         if not isinstance(route['id'], str) or not TOKEN.fullmatch(route['id']) or route['id'] in ids:
             raise ValueError('invalid chain route ID')
@@ -66,6 +75,12 @@ def validate_routes(routes):
             raise ValueError('invalid chain exit schema')
         settings = Settings(endpoint['domain'], 'Exit', port=endpoint['port'])
         ws_path(endpoint['ws_path'])
+        if 'users' in route:
+            users = route['users']
+            if (not isinstance(users, list) or not 0 <= len(users) <= 128 or
+                    any(not isinstance(u, str) or str(uuid.UUID(u)) != u for u in users) or
+                    len(set(users)) != len(users)):
+                raise ValueError('invalid chain route users')
         pair = (settings.domain, settings.port)
         if pair in endpoints:
             raise ValueError('duplicate chain exit')

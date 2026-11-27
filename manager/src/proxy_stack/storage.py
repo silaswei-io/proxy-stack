@@ -13,9 +13,9 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from . import render, rules, chains
+from . import access, render, rules, chains
 from .model import Settings, TOKEN, username, subscription_endpoint
-from .topology import initialize, validate, invalidate
+from .topology import initialize, validate, invalidate_changed
 
 
 def atomic_file(path, content, mode=0o600):
@@ -93,7 +93,7 @@ class Store:
         subscription_endpoint(state)
         if not state["ws_path"].startswith("/ws/") or not TOKEN.fullmatch(state["ws_path"][4:]):
             raise ValueError("invalid WebSocket path")
-        return validate(state)
+        return access.validate_users(validate(state))
 
     def settings(self, state):
         return Settings(**state["settings"])
@@ -184,7 +184,15 @@ class Store:
         if subscription and not private:
             writes.append((self.model / "state.json", render.encoded(state)))
         if private:
-            xray_state = dict(state, chains=chains.entry_routes(state, state["nodes"].get("local")))
+            local_node = state["nodes"].get("local")
+            if local_node and local_node["enabled"]:
+                xray_state = {
+                    "ws_path": state["ws_path"],
+                    "users": {str(i): {"uuid": u} for i, u in enumerate(access.node_direct_users(state, "local"))},
+                    "chains": chains.entry_routes(state, local_node),
+                }
+            else:
+                xray_state = {"ws_path": state["ws_path"], "users": {}, "chains": []}
             writes += [(self.model / "state.json", render.encoded(state)),
                        (self.runtime / "xray/config.json", render.xray(xray_state)),
                        (self.runtime / "caddy/Caddyfile", render.caddy(settings, state)),
@@ -226,27 +234,145 @@ class Store:
             self.commit(state, cache, private=True)
             return state
 
-    def mutate_user(self, action, name):
+    def user_list(self):
+        with self.locked(updater=True):
+            state = self.state()
+            if self.settings(state).role != "hub":
+                raise ValueError("manage users on the subscription hub")
+            ordered = sorted(state["users"], key=lambda n: (n != "owner", n))
+            return [access.describe_user(state, name, state["users"][name]) for name in ordered]
+
+    def user_access(self, name):
         username(name)
+        with self.locked(updater=True):
+            state = self.state()
+            if self.settings(state).role != "hub":
+                raise ValueError("manage users on the subscription hub")
+            if name not in state["users"]:
+                raise ValueError("unknown user")
+            return access.describe_user_detail(state, name, state["users"][name])
+
+    def mutate_user(self, action, name, *, nodes=(), chains=(), all_access=False, none_access=False):
+        username(name)
+        nodes_list = list(nodes or ())
+        chains_list = list(chains or ())
         with self.locked():
-            state = copy.deepcopy(self.state())
-            if name == "owner":
-                raise ValueError("the persistent owner cannot be added or revoked")
+            before = self.state()
+            state = copy.deepcopy(before)
+            if self.settings(state).role != "hub":
+                raise ValueError("manage users on the subscription hub")
+
+            def validate_targets(allow_disabled_nodes=False):
+                for node_id in nodes_list:
+                    if not isinstance(node_id, str) or node_id not in state["nodes"]:
+                        raise ValueError("unknown node ID: " + str(node_id))
+                    if not allow_disabled_nodes and not state["nodes"][node_id]["enabled"]:
+                        raise ValueError("unknown active node ID: " + node_id)
+                for chain_ident in chains_list:
+                    if not isinstance(chain_ident, str) or chain_ident not in state.get("chains", {}):
+                        raise ValueError("unknown chain: " + str(chain_ident))
+
             if action == "add":
+                if name == "owner":
+                    raise ValueError("the persistent owner cannot be added or revoked")
                 if name in state["users"]:
                     raise ValueError("user already exists")
-                state["users"][name] = self.credentials()
+                if all_access and (nodes_list or chains_list):
+                    raise ValueError("cannot combine --all with --node or --chain")
+                if none_access:
+                    raise ValueError("--none is only for user set")
+                validate_targets()
+                entry = self.credentials()
+                if all_access:
+                    entry["access"] = access.full_scope()
+                else:
+                    entry["access"] = {
+                        "mode": "restricted",
+                        "nodes": sorted(set(nodes_list)),
+                        "chains": sorted(set(chains_list)),
+                    }
+                state["users"][name] = entry
+                if len(state["users"]) > 128:
+                    raise ValueError("user limit reached")
             elif action == "revoke":
+                if name == "owner":
+                    raise ValueError("the persistent owner cannot be added or revoked")
                 if name not in state["users"]:
                     raise ValueError("unknown user")
                 del state["users"][name]
+            elif action == "grant":
+                if name == "owner":
+                    raise ValueError("owner always has unrestricted access and cannot be modified")
+                if name not in state["users"]:
+                    raise ValueError("unknown user")
+                if all_access and (nodes_list or chains_list):
+                    raise ValueError("cannot combine --all with --node or --chain")
+                if not all_access and not nodes_list and not chains_list:
+                    raise ValueError("specify --all, --node, or --chain")
+                if none_access:
+                    raise ValueError("--none is only for user set")
+                user = state["users"][name]
+                if all_access:
+                    user["access"] = access.full_scope()
+                else:
+                    validate_targets()
+                    if access.is_unrestricted(name, user):
+                        raise ValueError("user already has full access; use 'user set' or 'user deny --all' to restrict")
+                    user["access"] = {
+                        "mode": "restricted",
+                        "nodes": sorted(set(user["access"]["nodes"]) | set(nodes_list)),
+                        "chains": sorted(set(user["access"]["chains"]) | set(chains_list)),
+                    }
+            elif action == "deny":
+                if name == "owner":
+                    raise ValueError("owner access cannot be restricted")
+                if name not in state["users"]:
+                    raise ValueError("unknown user")
+                if all_access and (nodes_list or chains_list):
+                    raise ValueError("cannot combine --all with --node or --chain")
+                if not all_access and not nodes_list and not chains_list:
+                    raise ValueError("specify --all, --node, or --chain")
+                if none_access:
+                    raise ValueError("--none is only for user set")
+                user = state["users"][name]
+                if all_access:
+                    user["access"] = access.empty_scope()
+                else:
+                    validate_targets(allow_disabled_nodes=True)
+                    if access.is_unrestricted(name, user):
+                        raise ValueError("user has full access; use 'user deny --all' or 'user set' to restrict")
+                    user["access"] = {
+                        "mode": "restricted",
+                        "nodes": [n for n in user["access"]["nodes"] if n not in set(nodes_list)],
+                        "chains": [c for c in user["access"]["chains"] if c not in set(chains_list)],
+                    }
+            elif action == "set":
+                if name == "owner":
+                    raise ValueError("owner access cannot be restricted")
+                if name not in state["users"]:
+                    raise ValueError("unknown user")
+                if all_access and (none_access or nodes_list or chains_list):
+                    raise ValueError("cannot combine --all with --none, --node, or --chain")
+                if none_access and (nodes_list or chains_list):
+                    raise ValueError("cannot combine --none with --node or --chain")
+                if not all_access and not none_access and not nodes_list and not chains_list:
+                    raise ValueError("specify --all, --none, --node, or --chain")
+                user = state["users"][name]
+                if all_access:
+                    user["access"] = access.full_scope()
+                elif none_access:
+                    user["access"] = access.empty_scope()
+                else:
+                    validate_targets()
+                    user["access"] = {
+                        "mode": "restricted",
+                        "nodes": sorted(set(nodes_list)),
+                        "chains": sorted(set(chains_list)),
+                    }
             else:
                 raise ValueError("invalid user action")
-            if self.settings(state).role != "hub":
-                raise ValueError("manage users on the subscription hub")
-            if len(state["users"]) > 128:
-                raise ValueError("user limit reached")
-            invalidate(state)
+            access.validate_users(state)
+            invalidate_changed(before, state)
             self.commit(state, self.read(self.cache / "rules.json"), private=True)
 
     def update(self, fetch=rules.download):

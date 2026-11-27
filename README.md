@@ -100,9 +100,16 @@ docker run --rm ghcr.io/silaswei-io/proxy-stack:v1.0.0 installer | bash -s -- \
 ./proxyctl menu                     # 中文菜单；终端中无参数也可打开
 ./proxyctl finish                   # 检查完成条件；成功才显示 Mihomo / Quantumult X 链接
 ./proxyctl links --labelled         # 显式披露 owner 五个私密 URL，不检查就绪
-./proxyctl user add alice           # 独立 UUID/token，下发所有节点
+./proxyctl user list                              # 查看所有用户与权限范围（all 或指定节点/线路）
+./proxyctl user add alice                         # 默认最小权限（无节点/无线路），后续可按需授权
+./proxyctl user add bob --chain usa --node local  # 创建时直接授予指定节点/两跳线路
+./proxyctl user add carol --all                   # 创建时授予全部权限
+./proxyctl user access bob                        # 查看单个用户已授权节点与线路
+./proxyctl user grant alice --chain usa           # 追加授权节点/线路（或 --all 切为全部权限）
+./proxyctl user deny bob --node local             # 取消指定授权（或 --all 清空为最小权限）
+./proxyctl user set bob --chain usa               # 原子重置权限（支持 --node/--chain/--all/--none）
 ./proxyctl links --user alice
-./proxyctl user revoke alice        # 立即移除订阅，等待各节点应用回执
+./proxyctl user revoke alice                      # 立即移除订阅，并仅向受影响节点下发撤销
 ./proxyctl node list                # ID、desired、acknowledged、active、同步状态
 ./proxyctl node code                # 显式显示一次性加入码
 ./proxyctl node remove NODE_ID      # 立即使节点控制凭据失效；本机 ID 为 local
@@ -122,7 +129,7 @@ Quantumult X 的 `quantumult-x` 链接应按**完整配置文件**导入，其�
 
 官方项目与镜像命名空间为 `silaswei-io/proxy-stack`，公开版本仍为 `v1.0.0`。旧 `ghcr.io/silaswei/proxy-stack:v1.0.0` 的受管安装可重跑新安装器或运行新版 `proxyctl upgrade`，仅迁移官方镜像默认，保留 UUID、token、WS 路径和其他设置。自定义镜像和其他标签需手动迁移。已有安装要启用新订阅路由，请正常重跑新安装器（不用 `--prepare-only`）；`proxyctl upgrade` 只更新镜像默认与原本运行的服务，保留现有运行配置。安装器的模板更新仍使用原有事务备份/回滚；upgrade 在解析新镜像失败时恢复 `.env`，服务重建失败时可将 TOOL_IMAGE 恢复为旧官方地址后重试。
 
-节点不生成自己的订阅链接；所有订阅与规则链接均指向中心，节点连接地址使用各节点自己的 IP/域名和 WS 路径。owner 永久保留；朋友标识匹配 `[a-z][a-z0-9_-]{0,31}`。添加/撤销不会更改其他用户的 UUID/token/URL。用户变更由各节点自动应用，重启该节点的 Xray 会中断其已有连接。
+节点不生成自己的订阅链接；所有订阅与规则链接均指向中心，节点连接地址使用各节点自己的 IP/域名和 WS 路径。owner 永久保留全部权限，不可限制或撤销；升级前已存在的无显式权限字段的旧朋友继续保留全部权限，确保零中断升级。新通过 `user add` 添加的朋友默认**最小权限**（无直连节点、无两跳线路，默认代理流量 `REJECT`/`reject`），除非创建时显式传入 `--node`、`--chain` 或 `--all`。权限同时在**服务端 Xray 与订阅端强制生效**：仅被授予某两跳线路的用户不会被下发入口直连 UUID，也不会在其他无关节点生效；其 Mihomo / Quantumult X 订阅、DNS 引导和规则文件也仅包含订阅源与该用户实际可达的入口/直连端点，不泄漏未授权节点的私密 IP 或域名。移除线路或节点时会自动清理所有用户的对应授权，后续重建同名线路不会复活旧授权。朋友标识匹配 `[a-z][a-z0-9_-]{0,31}`。添加/授权/撤销不会更改其他用户的 UUID/token/URL，且仅向有效配置发生变化的受影响节点递增 generation。中文交互菜单 20–21 可查看并管理朋友权限。
 
 `node list` 的 `synced` 表示该节点已校验配置、成功启动 Xray 并回执当前 generation；`pending` 表示当前授权尚未确认；`offline` 表示超出租约心跳窗口；`removed` 表示已禁用。`acknowledged` 是最后确认版本，`active` 仅在当前版本就绪且租约有效时显示，否则为 0。不能把撤销后的 pending/offline 称作已应用。
 

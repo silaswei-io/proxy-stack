@@ -88,8 +88,8 @@ class HubTests(unittest.TestCase):
     def test_aggregate_endpoints_hub_resources_independent_users(self):
         peers = [self.enroll('8.8.8.8', 'IPv4')[0], self.enroll('2606:4700:4700::1111', 'IPv6')[0],
                  self.enroll('node.example.com', 'Domain')[0]]
-        self.store.mutate_user('add', 'alice')
-        self.store.mutate_user('add', 'bob')
+        self.store.mutate_user('add', 'alice', all_access=True)
+        self.store.mutate_user('add', 'bob', all_access=True)
         for peer in peers:
             desired = self.exchange(peer)
             self.assertEqual(self.config()['proxies'], [])
@@ -123,7 +123,7 @@ class HubTests(unittest.TestCase):
         self.exchange(peer, generation=desired['generation'])
         self.exchange(peer, 'ack', desired['generation'])
         self.assertEqual(self.store.current(), current)
-        self.store.mutate_user('add', 'alice')
+        self.store.mutate_user('add', 'alice', all_access=True)
         owner = self.store.state()['users']['owner']
         self.assertEqual(self.hub.status()[0]['status'], 'pending')
         with self.assertRaises(ValueError):
@@ -265,7 +265,7 @@ class HubTests(unittest.TestCase):
             updater = pool.submit(self.store.update, fetch)
             self.assertTrue(entered.wait(2))
             try:
-                mutation = pool.submit(self.store.mutate_user,'add','alice')
+                mutation = pool.submit(self.store.mutate_user, 'add', 'alice', all_access=True)
                 mutation.result(timeout=2)
                 desired = self.exchange(peer)
                 self.assertIn(self.store.state()['users']['alice']['uuid'],desired['users'])

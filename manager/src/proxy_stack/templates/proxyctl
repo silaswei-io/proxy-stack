@@ -33,7 +33,7 @@ case "$cmd" in
     fi
     exec 3<>/dev/tty
     while :; do
-      printf '\n代理管理\n订阅与朋友\n  1) 我的订阅 / Quantumult X 链接\n  2) 添加朋友并显示订阅\n  3) 撤销朋友\n服务与完成检查\n  4) 重试完成检查\n  5) 服务和规则状态\n  6) 刷新规则\n  7) 更新 v1.0.0 镜像\n节点管理\n  8) 节点同步状态\n  9) 生成限时加入码\n  10) 移除节点\n  11) 加入已有中心\n线路管理（在中心操作）\n  12) 查看两跳线路\n  13) 添加两跳线路\n  14) 移除两跳线路\n  15) 显示/隐藏节点直连订阅\n订阅域名（在中心操作）\n  16) 查看订阅域名与原地址\n  17) 添加订阅域名（先配置 DNS）\n  18) 移除订阅域名\n  19) 恢复中断的域名操作\n  0) 退出\n选择: ' >&3
+      printf '\n代理管理\n订阅与朋友\n  1) 我的订阅 / Quantumult X 链接\n  2) 添加朋友并显示订阅\n  3) 撤销朋友\n服务与完成检查\n  4) 重试完成检查\n  5) 服务和规则状态\n  6) 刷新规则\n  7) 更新 v1.0.0 镜像\n节点管理\n  8) 节点同步状态\n  9) 生成限时加入码\n  10) 移除节点\n  11) 加入已有中心\n线路管理（在中心操作）\n  12) 查看两跳线路\n  13) 添加两跳线路\n  14) 移除两跳线路\n  15) 显示/隐藏节点直连订阅\n订阅域名（在中心操作）\n  16) 查看订阅域名与原地址\n  17) 添加订阅域名（先配置 DNS）\n  18) 移除订阅域名\n  19) 恢复中断的域名操作\n朋友权限（在中心操作）\n  20) 查看朋友列表与权限\n  21) 管理朋友权限（查看/授权/取消/重置）\n  0) 退出\n选择: ' >&3
       IFS= read -r choice <&3 || break
       case "$choice" in
         1) "$0" links --labelled || : ;;
@@ -41,7 +41,10 @@ case "$cmd" in
           printf '朋友标识（英文/拼音，小写字母开头，最多32位，可含数字、_、-）: ' >&3
           IFS= read -r friend <&3 || break
           if [ "$choice" = 2 ]; then
-            if "$0" user add "$friend"; then "$0" links --user "$friend" --labelled || :; fi
+            if "$0" user add "$friend"; then
+              printf '提示：新朋友默认最小权限（无节点/无线路），可用菜单 21 或 ./proxyctl user grant/set 授权。\n' >&3
+              "$0" links --user "$friend" --labelled || :
+            fi
           else
             printf '撤销将下发所有节点，离线节点租约到期停止。确认撤销 %s？[y/N]: ' "$friend" >&3
             IFS= read -r answer <&3 || break
@@ -103,8 +106,53 @@ case "$cmd" in
           case "$answer" in y|Y) "$0" domain remove || : ;; esac
           ;;
         19) "$0" domain recover || : ;;
+        20) "$0" user list || : ;;
+        21)
+          "$0" user list || :
+          "$0" node list || :
+          "$0" chain list || :
+          printf '朋友标识: ' >&3
+          IFS= read -r friend <&3 || break
+          printf '操作（access=查看 / grant=授权 / deny=取消 / set=重置）: ' >&3
+          IFS= read -r op <&3 || break
+          case "$op" in
+            access) "$0" user access "$friend" || : ;;
+            grant|deny|set)
+              if [ "$op" = set ]; then
+                printf '范围（all=全部 / none=清空 / custom=指定节点和线路）: ' >&3
+              else
+                printf '范围（all=全部 / custom=指定节点和线路）: ' >&3
+              fi
+              IFS= read -r scope <&3 || break
+              case "$scope" in
+                all) "$0" user "$op" "$friend" --all || : ;;
+                none)
+                  if [ "$op" = set ]; then
+                    "$0" user set "$friend" --none || :
+                  else
+                    printf '仅 set 支持 none；deny 请用 all 清空。\n' >&3
+                  fi
+                  ;;
+                custom)
+                  printf '节点 ID（空格分隔，可留空；本机为 local）: ' >&3
+                  IFS= read -r node_ids <&3 || break
+                  printf '线路标识（空格分隔，可留空）: ' >&3
+                  IFS= read -r chain_ids <&3 || break
+                  set -- "$op" "$friend"
+                  set -f
+                  for n in $node_ids; do set -- "$@" --node "$n"; done
+                  for c in $chain_ids; do set -- "$@" --chain "$c"; done
+                  set +f
+                  "$0" user "$@" || :
+                  ;;
+                *) printf '无效范围。\n' >&3 ;;
+              esac
+              ;;
+            *) printf '无效操作。\n' >&3 ;;
+          esac
+          ;;
         0) break ;;
-        *) printf '请选择 0–19。\n' >&3 ;;
+        *) printf '请选择 0–21。\n' >&3 ;;
       esac
     done
     ;;
@@ -213,7 +261,7 @@ case "$cmd" in
     docker compose down
     ;;
   *)
-    echo "Usage: ./proxyctl {domain add HOST [--port PORT]|domain show/list/remove/recover|menu|init|finish [--wait 0..120]|links [--user NAME] [--labelled] [--original]|status|verify|update-rules|upgrade|user add/revoke NAME|node code/list/remove ID|node publish ID on/off|chain add IDENT --name NAME --entry ID --exit ID|chain list/remove IDENT|join|detach|up|down}"
+    echo "Usage: ./proxyctl {domain add HOST [--port PORT]|domain show/list/remove/recover|menu|init|finish [--wait 0..120]|links [--user NAME] [--labelled] [--original]|status|verify|update-rules|upgrade|user list|user access NAME|user add/grant/deny NAME [--node ID ...] [--chain IDENT ...] [--all]|user set NAME [--node ID ...] [--chain IDENT ...] [--all|--none]|user revoke NAME|node code/list/remove ID|node publish ID on/off|chain add IDENT --name NAME --entry ID --exit ID|chain list/remove IDENT|join|detach|up|down}"
     exit 2
     ;;
 esac

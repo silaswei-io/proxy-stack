@@ -4,6 +4,7 @@ The listener is internal to the Compose network. Caddy exposes only four exact
 POST routes. No handler fetches caller-supplied URLs or logs bearer credentials.
 """
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -18,10 +19,10 @@ import urllib.request
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import render
+from . import access, render
 from .model import Settings, TOKEN
 from .storage import atomic_file
-from .topology import ws_path
+from .topology import ws_path, invalidate_nodes, invalidate_changed
 from . import chains
 
 MAX_BODY = 65536
@@ -156,8 +157,9 @@ class Hub:
         return identifier, node
 
     def desired(self, state, node):
+        node_id = access.resolve_node_id(state, node)
         desired = {'generation': node['desired'], 'lease_seconds': self.store.settings(state).lease_seconds,
-                   'ws_path': node['ws_path'], 'users': [u['uuid'] for u in state['users'].values()]}
+                   'ws_path': node['ws_path'], 'users': access.node_direct_users(state, node_id)}
         routes = chains.entry_routes(state, node)
         if routes:
             desired['chains'] = routes
@@ -177,9 +179,11 @@ class Hub:
                 identifier, node = self.authenticate(state, authorization)
             publish = False
             if action == 'detach':
+                before = copy.deepcopy(state)
                 node['enabled'], node['ready'] = False, False
                 node.pop('auth', None)
-                self.invalidate_entries(state, identifier)
+                access.prune_node(state, identifier)
+                invalidate_changed(before, state)
                 publish = True
             elif action == 'ack':
                 if data['generation'] != node['desired']:
@@ -204,28 +208,25 @@ class Hub:
 
     def remove(self, identifier):
         with self.store.locked():
-            state = self.state()
+            before = self.state()
+            state = copy.deepcopy(before)
             if identifier not in state['nodes'] or not state['nodes'][identifier]['enabled']:
                 raise ValueError('unknown active node ID')
             node = state['nodes'][identifier]
             node['enabled'], node['ready'] = False, False
             node.pop('auth', None)
-            self.invalidate_entries(state, identifier)
+            access.prune_node(state, identifier)
+            invalidate_changed(before, state)
             self.save(state, publish=True)
 
     @staticmethod
     def invalidate_entries(state, exit_id):
         entries = {c['entry'] for c in state.get('chains', {}).values() if c['exit'] == exit_id}
-        Hub.invalidate_nodes(state, entries)
+        invalidate_nodes(state, entries)
 
     @staticmethod
     def invalidate_nodes(state, identifiers):
-        if identifiers:
-            state['generation'] += 1
-            for ident in identifiers:
-                node = state['nodes'][ident]
-                if node['enabled']:
-                    node['desired'], node['ready'] = state['generation'], False
+        invalidate_nodes(state, identifiers)
 
     def publish(self, identifier, visible):
         if type(visible) is not bool:
@@ -249,7 +250,8 @@ class Hub:
                              status='ready' if all(available(n) for n in (c['entry'], c['exit'])) else 'unavailable')
                         for k, c in state.get('chains', {}).items()]
         with self.store.locked():
-            state = self.state()
+            before = self.state()
+            state = copy.deepcopy(before)
             from .model import username
             username(ident)
             lines = state.setdefault('chains', {})
@@ -264,10 +266,11 @@ class Hub:
             elif action == 'remove':
                 if ident not in lines:
                     raise ValueError('unknown chain')
-                entry = lines.pop(ident)['entry']
+                lines.pop(ident)
+                access.prune_chain(state, ident)
             else:
                 raise ValueError('invalid chain action')
-            self.invalidate_nodes(state, {entry})
+            invalidate_changed(before, state)
             self.save(state, publish=True)
 
     def reap(self):

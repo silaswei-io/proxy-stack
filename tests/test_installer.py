@@ -1465,6 +1465,20 @@ class InstallerTests(unittest.TestCase):
         state = json.loads((self.destination / "data/model/state.json").read_text())
         self.assertEqual(state["settings"]["node_name"], "我的 节点")
 
+    def test_user_access_menu_and_wrapper_forwarding(self):
+        from proxy_stack.storage import Store
+        self.assert_ok(self.install('--prepare-only'))
+        store = Store(self.destination / 'data')
+        # Menu 2 adds friend with least-privilege, 20 lists users, 21 grants/inspects/resets access.
+        code, output = self.terminal(
+            [str(self.destination / 'proxyctl'), 'menu'],
+            '2\nbob\n20\n21\nbob\ngrant\ncustom\nlocal\n\n21\nbob\naccess\n21\nbob\ndeny\nall\n21\nbob\nset\nall\n0\n',
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn('默认最小权限', output)
+        self.assertIn('"name": "bob"', output)
+        self.assertEqual(store.state()['users']['bob']['access'], {'mode': 'all'})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,7 +60,7 @@ class ChainTests(unittest.TestCase):
         desired = self.poll('local')
         self.assertTrue(exit_before == self.poll(self.exit))
         self.assertEqual(set(exit_before), {'generation', 'lease_seconds', 'users', 'ws_path'})
-        self.assertEqual(set(desired['chains'][0]), {'id', 'exit'})
+        self.assertEqual(set(desired['chains'][0]), {'id', 'exit', 'users'})
         encoded = json.dumps(desired)
         state = self.store.state()
         self.assertFalse(any(secret in encoded for secret in (self.peer['token'], self.exit, state['users']['owner']['token'], 'USA via Seoul')))
@@ -75,7 +75,7 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(len(self.proxies()), 3)
 
     def test_per_user_outbound_identity_revoke_and_recreation(self):
-        self.store.mutate_user('add', 'alice')
+        self.store.mutate_user('add', 'alice', all_access=True)
         self.add()
         self.sync()
         state = self.store.state()
@@ -111,7 +111,7 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(self.proxies(), [])
             self.assertEqual(self.hub.chain('list')[0]['status'], 'unavailable')
         self.sync()
-        self.store.mutate_user('add', 'alice')
+        self.store.mutate_user('add', 'alice', all_access=True)
         self.assertEqual(self.proxies(), [])
         self.sync()
         for action in ('detach', 'remove'):
